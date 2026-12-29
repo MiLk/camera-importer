@@ -14,7 +14,7 @@ use camera_importer::import::{self, ImportReport, Waiting};
 use camera_importer::jpeg;
 use camera_importer::library::{self, Choice, Day, DaySummary, ExportReport, Mark};
 use camera_importer::progress::{Progress, STOPPED};
-use camera_importer::settings::{LastBackup, Settings};
+use camera_importer::settings::{Backup, LastBackup, Settings};
 use camera_importer::PHOTO_START;
 use gpui::{
     div, img, point, prelude::*, px, rgb, size, App, Bounds, Context, Div, ElementId, FocusHandle,
@@ -91,19 +91,15 @@ impl Shown {
 enum Folder {
     Library,
     Card,
-    HardDisk,
-    Nas,
 }
 
 impl Folder {
-    const ALL: [Folder; 4] = [Folder::Library, Folder::Card, Folder::HardDisk, Folder::Nas];
+    const ALL: [Folder; 2] = [Folder::Library, Folder::Card];
 
     fn of(self, settings: &mut Settings) -> &mut Option<PathBuf> {
         match self {
             Folder::Library => &mut settings.library,
             Folder::Card => &mut settings.card,
-            Folder::HardDisk => &mut settings.hard_disk,
-            Folder::Nas => &mut settings.nas,
         }
     }
 
@@ -111,8 +107,6 @@ impl Folder {
         match self {
             Folder::Library => settings.library.as_ref(),
             Folder::Card => settings.card.as_ref(),
-            Folder::HardDisk => settings.hard_disk.as_ref(),
-            Folder::Nas => settings.nas.as_ref(),
         }
     }
 
@@ -120,22 +114,13 @@ impl Folder {
         match self {
             Folder::Library => "Photo library",
             Folder::Card => "Memory card (optional)",
-            Folder::HardDisk => "Backup on the hard disk",
-            Folder::Nas => "Backup on the NAS",
         }
     }
 
-    /// What the folder is for, or what will be in it.
-    fn hint(self, settings: &Settings) -> String {
+    fn hint(self) -> &'static str {
         match self {
-            Folder::Library => "Photos are filed here by date. Those in its Import folder are waiting for it.".into(),
-            Folder::Card => "Adds buttons to import from the card and to check it.".into(),
-            Folder::HardDisk | Folder::Nas => {
-                match self.get(settings).and_then(|drive| settings.copy_in(drive)) {
-                    Some(copy) => format!("The library is copied to {}", copy.display()),
-                    None => "The library is copied to a folder of the same name in it.".into(),
-                }
-            }
+            Folder::Library => "Photos are filed here by date. Those in its Import folder are waiting for it.",
+            Folder::Card => "Adds buttons to import from the card and to check it.",
         }
     }
 }
@@ -659,12 +644,15 @@ impl ImporterView {
     }
 
     /// Change the settings, in the file as well. If that fails, nothing changes.
-    fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+    fn change_settings(
+        &mut self,
+        change: impl FnOnce(&mut Settings) -> Result<(), String>,
+    ) -> Result<(), String> {
         if let Some(e) = &self.settings_problem {
             return Err(e.clone());
         }
         let mut settings = self.settings.clone();
-        change(&mut settings);
+        change(&mut settings)?;
         settings.check_folders()?;
         settings.save(&self.settings_path)?;
         self.settings = settings;
@@ -677,10 +665,7 @@ impl ImporterView {
         }
         let changed = self.change_settings(|settings| {
             *which.of(settings) = folder;
-            // The last backup wasn't of these folders.
-            if which != Folder::Card {
-                settings.last_backup = None;
-            }
+            Ok(())
         });
         if let Err(e) = changed {
             return self.fail(e, cx);
@@ -693,6 +678,41 @@ impl ImporterView {
             self.refresh_days(cx);
         }
         cx.notify();
+    }
+
+    fn change_backups(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Settings) -> Result<(), String>,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        let changed = self.change_settings(|settings| {
+            // The last backup wasn't of these folders.
+            settings.last_backup = None;
+            change(settings)
+        });
+        match changed {
+            Ok(()) => self.notice = None,
+            Err(e) => self.notice = Some(Notice::new(e, true)),
+        }
+        cx.notify();
+    }
+
+    /// Ask what to back up, then where to.
+    fn add_backup(&mut self, cx: &mut Context<Self>) {
+        self.choose_folder("Back up this folder", cx, |this, from, cx| {
+            this.choose_folder("Back up to this folder", cx, |this, to, cx| {
+                this.change_backups(cx, |s| s.add_backup(Backup { from, to, ..Default::default() }))
+            })
+        })
+    }
+
+    fn leave_out(&mut self, backup: Backup, cx: &mut Context<Self>) {
+        self.choose_folder("Leave out", cx, move |this, folder, cx| {
+            this.change_backups(cx, |settings| settings.leave_out(&backup, &folder))
+        })
     }
 
     fn start_import(&mut self, source: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -737,7 +757,10 @@ impl ImporterView {
                 if report.is_complete() {
                     let when = chrono::Local::now().format("%-d %b %Y, %H:%M").to_string();
                     let last = LastBackup { when, without_year: left_out };
-                    if let Err(e) = this.change_settings(|s| s.last_backup = Some(last)) {
+                    if let Err(e) = this.change_settings(|s| {
+                        s.last_backup = Some(last);
+                        Ok(())
+                    }) {
                         notice.text += &format!(" {e}");
                     }
                 }
@@ -747,7 +770,10 @@ impl ImporterView {
     }
 
     fn toggle_unsorted(&mut self, cx: &mut Context<Self>) {
-        if let Err(e) = self.change_settings(|s| s.include_unsorted ^= true) {
+        if let Err(e) = self.change_settings(|s| {
+            s.include_unsorted ^= true;
+            Ok(())
+        }) {
             return self.fail(e, cx);
         }
         cx.notify();
@@ -1115,7 +1141,7 @@ impl ImporterView {
                         .gap_1()
                         .child(which.name())
                         .child(div().text_sm().text_color(rgb(if folder.is_some() { PICK } else { MUTED })).child(path))
-                        .child(muted(which.hint(&self.settings))),
+                        .child(muted(which.hint())),
                 )
                 .children((which == Folder::Card && folder.is_some()).then(|| {
                     button("no-card", "Clear", idle)
@@ -1129,16 +1155,75 @@ impl ImporterView {
                     }
                 })))
         });
-        div().size_full().flex().justify_center().p_6().child(
+        let backups = self.settings.backups.iter().enumerate().map(|(i, backup)| {
+            let excluded = backup.exclude.iter().enumerate().map(|(j, folder)| {
+                let (this_backup, this_folder) = (backup.clone(), folder.clone());
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(muted(format!("Leaves out {}", folder.display())))
+                    .child(button(ElementId::Name(format!("include-{i}-{j}").into()), "Include again", idle).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.change_backups(cx, |settings| {
+                                for b in settings.backups.iter_mut().filter(|b| **b == this_backup) {
+                                    b.exclude.retain(|f| *f != this_folder);
+                                }
+                                Ok(())
+                            })
+                        }),
+                    ))
+            });
+            let (to_change, to_remove) = (backup.clone(), backup.clone());
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .py_3()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(format!("{}. {}  \u{2192}  {}", i + 1, backup.from.display(), backup.to.display()))
+                        .children(excluded),
+                )
+                .child(button(("leave-out", i), "Leave out a folder...", idle).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if this.job.is_none() {
+                            this.leave_out(to_change.clone(), cx)
+                        }
+                    },
+                )))
+                .child(button(("remove", i), "Remove", idle).on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_backups(cx, |settings| {
+                        settings.backups.retain(|b| *b != to_remove);
+                        Ok(())
+                    })
+                })))
+        });
+        div().id("folders-screen").size_full().overflow_y_scroll().flex().justify_center().p_6().child(
             div()
                 .w_full()
-                .max_w(px(720.))
+                .max_w(px(820.))
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap_3()
                 .child(div().text_lg().child("Folders"))
                 .child(div().w_full().flex().flex_col().children(rows))
+                .child(div().text_lg().pt_4().child("Backups"))
+                .child(muted("Run in this order. They copy what is new or changed, and never delete anything."))
+                .child(div().w_full().flex().flex_col().children(backups))
+                .child(button("add-backup", "Add a backup...", idle).on_click(cx.listener(|this, _, _, cx| {
+                    if this.job.is_none() {
+                        this.add_backup(cx)
+                    }
+                })))
                 .child(button("folders-done", "Done", true).on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus, cx);
                     this.choosing_folders = false;
@@ -1443,26 +1528,21 @@ pub fn describe_import(report: &ImportReport) -> String {
 
 pub fn describe_backup(report: &BackupReport, left_out: Option<i32>) -> String {
     let mut text = if report.is_complete() { "Backup complete." } else { "Backup NOT complete." }.to_string();
-    text += &format!(" {} to the hard disk", plural(report.local.copied, "file"));
-    match &report.nas {
-        Some(nas) => text += &format!(", {} to the NAS.", nas.copied),
-        None => {
-            text += ". Nothing went to the NAS, because it couldn't be reached";
-            if let Some(why) = &report.nas_problem {
-                text += &format!(" ({why})");
-            }
-            text += ". Open it in File Explorer, then back up again.";
-        }
+    for step in &report.steps {
+        let to = step.to.display();
+        text += &match &step.problem {
+            None => format!(" {} to {to}.", plural(step.copied, "file")),
+            Some(why) => format!(" Nothing to {to} ({why})."),
+        };
     }
-    let steps = || std::iter::once(&report.local).chain(&report.nas);
-    let aside: usize = steps().map(|s| s.set_aside.len()).sum();
+    let aside: usize = report.steps.iter().map(|s| s.set_aside.len()).sum();
     if aside > 0 {
         text += &format!(
             " {} in the backup didn't match and moved to its _replaced folder.",
             plural(aside, "file")
         );
     }
-    let errors: Vec<&String> = steps().flat_map(|s| &s.errors).collect();
+    let errors: Vec<&String> = report.steps.iter().flat_map(|s| &s.errors).collect();
     if let Some(first) = errors.first() {
         text += &format!(" {} not copied. First one: {first}", plural(errors.len(), "file"));
     }

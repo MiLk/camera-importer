@@ -4,11 +4,11 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use camera_importer::backup::backup;
+use camera_importer::backup::{backup, BackupReport};
 use camera_importer::card::check;
 use camera_importer::import::import;
 use camera_importer::progress::{Progress, STOPPED};
-use camera_importer::settings::Settings;
+use camera_importer::settings::{Backup, Settings};
 
 /// The smallest file that has a camera date, padded to look different per `seed`.
 fn photo(date: &str, seed: u8) -> Vec<u8> {
@@ -21,6 +21,15 @@ fn photo(date: &str, seed: u8) -> Vec<u8> {
     out.extend(tiff);
     out.extend(vec![seed; 9_000_000]);
     out
+}
+
+fn job(from: PathBuf, to: PathBuf) -> Backup {
+    Backup { from, to, ..Default::default() }
+}
+
+/// How many files each backup copied.
+fn copied(report: &BackupReport) -> Vec<usize> {
+    report.steps.iter().map(|s| s.copied).collect()
 }
 
 struct Drives {
@@ -37,9 +46,7 @@ impl Drives {
         }
         let settings = Settings {
             library: Some(base.join("f/Camera")),
-            hard_disk: Some(base.join("h")),
-            nas: Some(base.join("nas")),
-            nas_wait_seconds: 0,
+            backups: vec![job(base.join("f"), base.join("h")), job(base.join("h"), base.join("nas"))],
             unsorted_year: Some(2026),
             ..Default::default()
         };
@@ -60,7 +67,7 @@ impl Drives {
         let t = SystemTime::now() - Duration::from_secs(days * 86400);
         File::options().write(true).open(self.at(path)).unwrap().set_modified(t).unwrap();
     }
-    fn run(&self) -> camera_importer::backup::BackupReport {
+    fn run(&self) -> BackupReport {
         backup(&self.settings, &Progress::default()).unwrap()
     }
 }
@@ -126,18 +133,20 @@ fn backup_copies_what_is_new_and_skips_what_it_should() {
     d.put("f/Camera/2025_12/Thumbs.db", b"x");
     d.put("f/Camera/Other/notes.txt", b"notes");
     d.put("h/Camera/2020_12/20201225/DSCF0001.JPG", b"only on h");
-    // Beside the library, so none of the app's business.
-    d.put("f/Beside/a.jpg", b"stays on f");
-    d.put("h/Private/a.jpg", b"stays on h");
+    d.put("f/Beside/a.jpg", b"beside the library");
+    d.put("h/Private/deep/a.jpg", b"stays on h");
+    d.put("h/Beside/Private/a.jpg", b"another folder of that name");
+    // Upper and lower case are the same folder on Windows.
+    d.settings.backups[1].exclude = vec!["private".into()];
 
     let r = d.run();
     assert!(r.is_complete());
-    assert_eq!((r.local.copied, r.nas.unwrap().copied), (2, 3));
+    assert_eq!(copied(&r), [3, 5]);
     assert_eq!(d.read("nas/Camera/2025_12/20251225/DSCF0001.JPG"), a);
     assert_eq!(d.read("nas/Camera/2020_12/20201225/DSCF0001.JPG"), b"only on h");
+    assert_eq!(d.read("nas/Beside/a.jpg"), b"beside the library");
+    assert!(d.at("nas/Beside/Private/a.jpg").exists());
     for absent in [
-        "h/Beside",
-        "nas/Beside",
         "nas/Private",
         "h/Camera/2026_12",
         "nas/Camera/2026_12",
@@ -148,7 +157,7 @@ fn backup_copies_what_is_new_and_skips_what_it_should() {
     }
 
     let r = d.run();
-    assert_eq!((r.local.copied, r.nas.unwrap().copied), (0, 0));
+    assert_eq!(copied(&r), [0, 0]);
 
     // An edited selection replaces the older backup, without fuss.
     d.put("f/Camera/2025_12/20251225/selection.json", b"new");
@@ -158,7 +167,7 @@ fn backup_copies_what_is_new_and_skips_what_it_should() {
     fs::remove_file(d.at("f/Camera/Other/notes.txt")).unwrap();
     d.settings.include_unsorted = true;
     let r = d.run();
-    assert!(r.local.set_aside.is_empty());
+    assert!(r.steps[0].set_aside.is_empty());
     assert_eq!(d.read("nas/Camera/2025_12/20251225/selection.json"), b"new");
     assert_eq!(d.read("nas/Camera/2026_12/20261225/DSCF0009.JPG"), a);
     assert_eq!(d.read("h/Camera/Other/notes.txt"), b"notes");
@@ -182,27 +191,32 @@ fn an_interrupted_copy_is_repaired_and_kept_aside() {
 
     let r = d.run();
     assert!(r.is_complete());
-    assert_eq!(r.local.set_aside.len(), 1);
-    assert_eq!(fs::read(&r.local.set_aside[0]).unwrap(), half);
+    assert_eq!(r.steps[0].set_aside.len(), 1);
+    assert_eq!(fs::read(&r.steps[0].set_aside[0]).unwrap(), half);
     assert_eq!(d.read(&format!("h/{path}")), a);
     assert_eq!(d.read(&format!("nas/{path}")), a);
-    assert!(!d.at("nas/Camera/_replaced").exists());
+    assert!(!d.at("nas/_replaced").exists());
     let r = d.run();
-    assert_eq!((r.local.copied, r.nas.unwrap().copied), (0, 0));
+    assert_eq!(copied(&r), [0, 0]);
 }
 
 #[test]
 fn missing_drives_are_never_mistaken_for_success() {
     let mut d = Drives::new("drives");
     d.put("f/Camera/2025_12/20251225/DSCF0001.JPG", &photo("2025:12:25 10:00:00", 1));
-    d.settings.nas = Some(d.at("gone"));
+    d.settings.backups[1].to = d.at("gone");
     let r = d.run();
-    assert!(!r.is_complete() && r.nas.is_none());
-    assert_eq!(r.local.copied, 1);
+    assert!(!r.is_complete() && r.steps[1].problem.is_some());
+    assert_eq!(copied(&r), [1, 0]);
+    // The first one failing doesn't keep the second from its work.
+    d.put("h/older.jpg", b"only on h");
+    d.settings.backups = vec![job(d.at("gone"), d.at("h")), job(d.at("h"), d.at("nas"))];
+    let r = d.run();
+    assert!(!r.is_complete() && r.steps[0].problem.is_some());
+    assert_eq!(copied(&r), [0, 2]);
     assert!(!d.at("gone").exists());
-    d.settings.hard_disk = Some(d.at("gone"));
+    d.settings.backups.clear();
     assert!(backup(&d.settings, &Progress::default()).is_err());
-    assert!(!d.at("gone").exists());
 }
 
 #[test]
@@ -240,13 +254,9 @@ fn a_card_is_only_safe_when_every_copy_is_identical() {
     d.put("card/DCIM/133_FUJI/DSCF0004.JPG", b"no date");
     assert!(!look(&d).safe_to_format());
     fs::remove_file(d.at("card/DCIM/133_FUJI/DSCF0004.JPG")).unwrap();
-    d.settings.nas = Some(d.at("gone"));
+    d.settings.backups[1].to = d.at("gone");
     assert!(!look(&d).safe_to_format());
-    // A backup that isn't set is an error, not one place fewer to check.
-    d.settings.nas = None;
-    assert!(check(&card, &d.settings, &Progress::default()).is_err());
-    assert!(backup(&d.settings, &Progress::default()).is_err());
-    d.settings.nas = Some(d.at("nas"));
+    d.settings.backups[1].to = d.at("nas");
 
     fs::create_dir_all(d.at("empty")).unwrap();
     let r = check(&d.at("empty"), &d.settings, &Progress::default()).unwrap();
@@ -258,7 +268,7 @@ fn a_sleeping_nas_is_waited_for() {
     let mut d = Drives::new("asleep");
     d.put("f/Camera/2025_12/20251225/DSCF0001.JPG", &photo("2025:12:25 10:00:00", 1));
     fs::rename(d.at("nas"), d.at("asleep")).unwrap();
-    d.settings.nas_wait_seconds = 20;
+    d.settings.backups[1].wait_seconds = Some(20);
     let (from, to) = (d.at("asleep"), d.at("nas"));
     let waking = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
@@ -267,7 +277,7 @@ fn a_sleeping_nas_is_waited_for() {
     let r = d.run();
     waking.join().unwrap();
     assert!(r.is_complete());
-    assert_eq!(r.nas.unwrap().copied, 1);
+    assert_eq!(copied(&r), [1, 1]);
 }
 
 #[test]
@@ -275,8 +285,8 @@ fn folders_start_empty_and_are_kept_in_the_file() {
     let d = Drives::new("settings");
     let path = d.at("app/settings.json");
     let fresh = Settings::load(&path).unwrap();
-    assert_eq!((&fresh.library, &fresh.card, &fresh.hard_disk, &fresh.nas), (&None, &None, &None, &None));
-    assert!(fresh.library().is_err() && fresh.places().is_err());
+    assert_eq!((&fresh.library, &fresh.card, fresh.backups.len()), (&None, &None, 0));
+    assert!(fresh.library().is_err());
     assert!(fresh.check_folders().is_ok());
 
     d.settings.save(&path).unwrap();
@@ -287,17 +297,76 @@ fn folders_start_empty_and_are_kept_in_the_file() {
 }
 
 #[test]
-fn a_library_and_its_backups_have_to_be_apart() {
+fn a_misspelled_exclusion_copies_nothing() {
+    let mut d = Drives::new("misspelled");
+    d.put("f/Camera/a.jpg", b"a");
+    d.put("h/Private/a.jpg", b"stays on h");
+    d.settings.backups[1].exclude = vec!["Privat".into()];
+    let r = d.run();
+    assert_eq!(copied(&r), [1, 0]);
+    assert!(!r.is_complete() && r.steps[1].problem.as_ref().unwrap().contains("Privat"));
+    assert!(fs::read_dir(d.at("nas")).unwrap().next().is_none());
+
+    // The window takes the full path of the folder.
+    d.settings.backups[1].exclude.clear();
+    let second = d.settings.backups[1].clone();
+    assert!(d.settings.leave_out(&second, &d.base.join("f/Camera")).is_err());
+    assert!(d.settings.leave_out(&second, &d.base.join("h")).is_err());
+    d.settings.leave_out(&second, &d.base.join("h/Private")).unwrap();
+    assert_eq!(d.settings.backups[1].exclude, [PathBuf::from("Private")]);
+    assert!(d.run().is_complete());
+    assert!(d.at("nas/Camera/a.jpg").exists() && !d.at("nas/Private").exists());
+}
+
+#[test]
+fn backups_that_could_harm_originals_are_refused() {
     let mut d = Drives::new("overlap");
-    assert!(d.settings.places().is_ok());
-    for hard_disk in ["f", "f/Camera", "f/Camera/Backup", "nas"] {
-        d.settings.hard_disk = Some(d.at(hard_disk));
-        assert!(d.settings.places().is_err(), "{hard_disk}");
-        assert!(backup(&d.settings, &Progress::default()).is_err(), "{hard_disk}");
+    let good = d.settings.backups.clone();
+    assert!(d.settings.check_folders().is_ok());
+    let at = |p: &str| d.base.join(p);
+    let bad = [
+        vec![job(at("f"), at("f/Backup"))],
+        vec![job(at("f/Camera/2025_12"), at("f"))],
+        vec![job(at("h"), at("f/Camera"))],                         // into the library
+        vec![job(at("f"), at("h")), job(at("h"), at("F"))],         // and back again
+        vec![job(at("x"), at("nas")), job(at("nas"), at("x/deep"))],
+        vec![job(at("f"), at("h")), job(at("x"), at("h/sub"))],     // two into one
+        vec![good[1].clone(), good[0].clone()],                     // in the wrong order
+        vec![job("somewhere".into(), at("h"))],
+        vec![job(at("x/../f"), at("h"))],
+        vec![Backup { exclude: vec!["../x".into()], ..good[0].clone() }],
+        vec![Backup { exclude: vec!["".into()], ..good[0].clone() }],
+        vec![Backup { exclude: vec![at("f/Camera")], ..good[0].clone() }],
+    ];
+    for backups in bad {
+        let settings = Settings { backups, ..d.settings.clone() };
+        assert!(settings.check_folders().is_err(), "{:?}", settings.backups);
+        assert!(backup(&settings, &Progress::default()).is_err());
     }
-    // Names that only start the same are fine.
-    d.settings.hard_disk = Some(d.at("nas2"));
-    assert!(d.settings.places().is_ok());
-    d.settings.hard_disk = Some("somewhere".into());
-    assert!(d.settings.places().is_err());
+
+    // Added in any order, they end up in the one that works.
+    d.settings.backups.clear();
+    d.settings.add_backup(good[1].clone()).unwrap();
+    d.settings.add_backup(good[0].clone()).unwrap();
+    assert_eq!(d.settings.backups, good);
+    assert!(d.settings.add_backup(good[0].clone()).is_err());
+    assert_eq!(d.settings.backups, good);
+    // Names that only start the same are different folders.
+    d.settings.add_backup(job(d.base.join("h"), d.base.join("nas2"))).unwrap();
+}
+
+#[test]
+fn the_card_check_follows_the_library_through_the_backups() {
+    let mut d = Drives::new("follow");
+    let places = |s: &Settings| s.library_copies().into_iter().map(|c| c.library).collect::<Vec<_>>();
+    assert_eq!(places(&d.settings), [d.at("h/Camera"), d.at("nas/Camera")]);
+    d.settings.backups[1].exclude = vec!["CAMERA".into()];
+    assert_eq!(places(&d.settings), [d.at("h/Camera")]);
+    // Only the library itself, under another name.
+    d.settings.backups = vec![job(d.at("f/Camera"), d.at("h/Copy")), job(d.at("h"), d.at("nas"))];
+    assert_eq!(places(&d.settings), [d.at("h/Copy"), d.at("nas/Copy")]);
+    // Without any backup of the library, no card is safe.
+    d.settings.backups = vec![job(d.at("f/Other"), d.at("h"))];
+    assert!(places(&d.settings).is_empty());
+    assert!(check(&d.at("card"), &d.settings, &Progress::default()).is_err());
 }

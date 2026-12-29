@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use crate::copy::read_piece;
 use crate::progress::Progress;
-use crate::settings::{Places, Settings};
+use crate::settings::{reach, Settings};
 use crate::{collect_files, date_folder, is_shot, taken_at};
 
 const PIECE: usize = 4 << 20;
@@ -71,26 +71,29 @@ fn identical(original: &Path, copies: &[Option<PathBuf>], progress: &Progress) -
 }
 
 pub fn check(card: &Path, settings: &Settings, progress: &Progress) -> Result<CardReport, String> {
-    let Places { library, hard_disk, nas } = settings.places()?;
+    let root = settings.library()?.to_path_buf();
+    let copies = settings.library_copies();
+    if copies.is_empty() {
+        return Err("No backup of the photo library is set up, so a card is never safe to format.".into());
+    }
     progress.start("Reading the card", 0);
     let files = collect_files(card).map_err(|e| format!("Can't read {}: {e}", card.display()))?;
     let (shots, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_shot(f));
-    // Up to a minute and a half for a sleeping NAS; the places below note if it failed.
-    let _ = settings.reach_nas(&nas.drive, progress)?;
+    // This gives a sleeping NAS time to wake up; the places below note if it didn't.
+    for copy in &copies {
+        let _ = reach(&copy.drive, copy.wait, progress)?;
+    }
 
-    // What to call each place, how to tell that it's there, and its library folder.
-    let places: [(String, &Path, &Path); 3] = [
-        (library.display().to_string(), &library, &library),
-        (hard_disk.library.display().to_string(), &hard_disk.drive, &hard_disk.library),
-        ("the NAS".to_string(), &nas.drive, &nas.library),
-    ];
+    // How to tell that each place is there, and its library folder.
+    let backups = copies.iter().map(|c| (c.drive.as_path(), c.library.as_path()));
+    let places: Vec<(&Path, &Path)> = std::iter::once((root.as_path(), root.as_path())).chain(backups).collect();
     let mut report = CardReport {
         shots: shots.len(),
         others: others.len(),
         undated: Vec::new(),
         places: places
             .iter()
-            .map(|(name, drive, _)| Place { name: name.clone(), reachable: drive.is_dir(), missing: Vec::new() })
+            .map(|(drive, library)| Place { name: library.display().to_string(), reachable: drive.is_dir(), missing: Vec::new() })
             .collect(),
     };
     let size = |f: &PathBuf| fs::metadata(f).map_or(0, |m| m.len());
@@ -110,7 +113,7 @@ pub fn check(card: &Path, settings: &Settings, progress: &Progress) -> Result<Ca
         let copies: Vec<Option<PathBuf>> = places
             .iter()
             .zip(&report.places)
-            .map(|((_, _, dir), place)| place.reachable.then(|| dir.join(&folder).join(name)))
+            .map(|((_, dir), place)| place.reachable.then(|| dir.join(&folder).join(name)))
             .collect();
         for (place, same) in report.places.iter_mut().zip(identical(shot, &copies, progress)?) {
             if place.reachable && !same {

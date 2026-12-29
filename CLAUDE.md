@@ -14,10 +14,10 @@ window (built with [gpui](https://gpui.rs/docs/)) does five things:
    with an optional exposure change (-2 to +2 stops).
 3. **Export:** write a small copy of the picks (2048 px, quality 90) to the
    day's `exports` folder, for Google Photos.
-4. **Back up:** copy what is new from the library to a hard disk, then from there
-   to a NAS.
+4. **Back up:** run a list of backups in order, each copying what is new in one folder
+   to another. They can be chained: library to hard disk, then hard disk to NAS.
 5. **Check a card:** compare every shot on it, byte for byte, with the library and
-   both backups, to know that it can be formatted.
+   every backup of it, to know that it can be formatted.
 
 ## Commands
 
@@ -39,10 +39,12 @@ No folder is built in. They are chosen in the window (**Folders...**) and kept i
 `%APPDATA%/camera-importer/settings.json`, described by `Settings` in
 `src/settings.rs`:
 
-- `library`: import files photos here, and backup copies from here. Photos waiting
-  to be filed are in its `Import` folder.
+- `library`: import files photos here. Photos waiting to be filed are in its `Import`
+  folder.
 - `card` (optional): where a memory card shows up.
-- `hard_disk`, `nas`: the library is copied to a folder of the same name in each.
+- `backups`: each has `from`, `to`, and optionally `exclude` (folders inside `from`)
+  and `wait_seconds` (90 by default for a network folder, 0 for others).
+- `unsorted_year` (optional): a year of the library to leave out of the backups.
 
 **This repository is public.** Keep real folder, drive, computer and people's names
 out of code, tests, documentation and commit messages. Use made-up ones.
@@ -64,7 +66,7 @@ out of code, tests, documentation and commit messages. Use made-up ones.
 - `src/copy.rs`: `copy_checked`, the only way files are copied. It writes to
   `NAME.copying`, reads that back to compare it, then renames it.
 - `src/settings.rs`: the folders, and checking that they make sense.
-- `src/backup.rs`: the two backup steps. `src/card.rs`: the card check.
+- `src/backup.rs`: running the backups. `src/card.rs`: the card check.
 - `src/progress.rs`: progress and stop flag, shared with the window.
 - `src/awake.rs`: stops Windows from sleeping during a job.
 - `src/lib.rs`, `src/raf.rs`: file walking and capture dates, reading only the
@@ -83,12 +85,16 @@ out of code, tests, documentation and commit messages. Use made-up ones.
   one that is newer but different (usually an interrupted copy by another
   program) goes to `_replaced/DATE/` first. Don't skip files just because the
   backup is newer: an interrupted copy has the full size and a recent date.
-- Backup only touches the library's own folder in `hard_disk` and `nas`. What is
-  beside it there may be private and must never reach the NAS.
-- The NAS may be asleep: `Settings::reach_nas` keeps trying before giving up.
-- A missing drive is an error or an incomplete backup, never a success. So is a
-  backup folder that isn't set.
-- `unsorted_year`, if set, is left out of the backup unless its box is ticked.
+- Excluded folders may be private. An `exclude` that matches nothing is probably
+  misspelled, so that backup stops before it copies anything.
+- `Settings::check_folders` refuses backups that could harm originals: into the
+  library or the card, into a folder an earlier backup reads, or two into one folder.
+- One backup failing doesn't stop the next, but then the whole isn't complete.
+- The card check finds the copies with `Settings::library_copies`, which follows the
+  library through the backups. Without any, a card is never safe.
+- A NAS may be asleep: `settings::reach` keeps trying before giving up.
+- A missing drive is an error or an incomplete backup, never a success.
+- `unsorted_year`, if set, is left out of the backups unless its box is ticked.
 - A settings file that can't be read is an error, and is never saved over.
 - Exposure is only applied on screen and to exports.
 - Only `.JPG`, `.RAF` and `.MOV` are imported, in upper or lower case. Other

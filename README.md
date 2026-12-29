@@ -31,11 +31,10 @@ release build: the debug build is slow with photos.
 Start the app without arguments to open it. The first time, it asks for the folders
 to use:
 
-- **Photo library:** where photos are filed by date, and what gets backed up. Its
-  `Import` folder holds the photos waiting to be filed.
+- **Photo library:** where photos are filed by date. Its `Import` folder holds the
+  photos waiting to be filed.
 - **Memory card** (optional): adds buttons to import from it and to check it.
-- **Backup on the hard disk** and **on the NAS:** the library is copied to a folder
-  of the same name in each. Nothing else in them is read or changed.
+- **Backups:** see below.
 
 **Folders...** changes them later.
 
@@ -44,11 +43,28 @@ to use:
   any other folder. The originals stay there.
 - **Export** writes a copy of each picked photo, 2048 pixels on its long edge, to
   the day's `exports` folder.
-- **Back up now** copies what is new in the library to the hard disk, then from there
-  to the NAS.
+- **Back up now** runs the backups, one after the other.
 - **Check the card** and **Check a card...** compare every photo and video on a card with the copies in
-  the library, on the hard disk and on the NAS. Only format the card if it says
+  the library and in every backup of it. Only format the card if it says
   "Safe to format".
+
+### Backups
+
+A backup copies what is new or changed in one folder to another. There can be several,
+and one can carry on from where another ends:
+
+1. `D:/Photos` to `G:/Backup`
+2. `G:/Backup` to `//nas/photos`, leaving out `Private`
+
+The second also copies what was only in `G:/Backup`. A folder that is left out isn't
+copied, but a copy made earlier isn't deleted either.
+
+If one backup can't run, for example because a drive is missing, the others still do,
+and the app says that it isn't complete. If a folder to leave out can't be found, its
+backup copies nothing, in case the name is misspelled. The `Import` folder is never
+backed up.
+
+### Picking photos
 
 Choose a day on the left to go through its JPEGs:
 
@@ -86,22 +102,24 @@ it, choose **Properties**, and add it to the end of **Target**:
 
 ## Settings
 
-The folders are kept in `%APPDATA%\camera-importer\settings.json`. Close the app
+All of this is kept in `%APPDATA%\camera-importer\settings.json`. Close the app
 before editing it:
 
 ```json
 {
   "library": "D:/Photos/Camera",
   "card": "E:/DCIM",
-  "hard_disk": "G:/Backup",
-  "nas": "//nas/photos",
-  "nas_wait_seconds": 90,
+  "backups": [
+    { "from": "D:/Photos", "to": "G:/Backup" },
+    { "from": "G:/Backup", "to": "//nas/photos", "exclude": ["Private"], "wait_seconds": 120 }
+  ],
   "unsorted_year": 2024
 }
 ```
 
-With `unsorted_year`, that year is left out of backups until you tick its box in the
-window. `nas_wait_seconds` is how long to wait for a NAS that is asleep.
+With `unsorted_year`, that year of the library is left out of the backups until you tick
+its box in the window. `wait_seconds` is how long to wait for a drive that is asleep: 90
+by default for a network folder, 0 for others.
 
 ## What it handles
 

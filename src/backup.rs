@@ -1,7 +1,6 @@
-//! Backing up the library to the hard disk, then from there to the NAS. Never deletes
-//! anything, and touches nothing beside the library's own folder on either.
+//! Running the backups, one after the other. Never deletes anything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,7 +8,7 @@ use std::time::Duration;
 use crate::copy::{check_space, copy_checked, gigabytes, same_content, set_modified, PARTIAL};
 use crate::import::IMPORT_FOLDER;
 use crate::progress::{Progress, STOPPED};
-use crate::settings::{Places, Settings};
+use crate::settings::{below, plain, reach, Backup, Settings};
 
 /// Where files go when a backup has to put another version in their place.
 const REPLACED: &str = "_replaced";
@@ -18,26 +17,26 @@ const IGNORED_FILES: [&str; 2] = ["Thumbs.db", "desktop.ini"];
 const SAME_TIME: Duration = Duration::from_secs(2);
 const ATTEMPTS: u32 = 3;
 
+/// How one backup went.
 #[derive(Debug, Default)]
 pub struct StepReport {
+    pub to: PathBuf,
     pub copied: usize,
     /// Different versions found in the backup, moved to the `_replaced` folder.
     pub set_aside: Vec<PathBuf>,
     pub errors: Vec<String>,
+    /// Why nothing could be copied at all.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct BackupReport {
-    pub local: StepReport,
-    /// None if the NAS couldn't be reached.
-    pub nas: Option<StepReport>,
-    /// Why it couldn't.
-    pub nas_problem: Option<String>,
+    pub steps: Vec<StepReport>,
 }
 
 impl BackupReport {
     pub fn is_complete(&self) -> bool {
-        self.local.errors.is_empty() && self.nas.as_ref().is_some_and(|n| n.errors.is_empty())
+        !self.steps.is_empty() && self.steps.iter().all(|s| s.errors.is_empty() && s.problem.is_none())
     }
 }
 
@@ -60,7 +59,9 @@ struct Todo {
 struct Scan<'a> {
     from: &'a Path,
     to: &'a Path,
-    skip: &'a [PathBuf],
+    /// What stays out of the backup, and which of it was found. All as `plain`.
+    skip: &'a HashSet<String>,
+    skipped: HashSet<String>,
     progress: &'a Progress,
     todo: Vec<Todo>,
     errors: Vec<String>,
@@ -119,10 +120,11 @@ impl Scan<'_> {
                 }
             };
             let name = entry.file_name();
-            if meta.is_dir() {
-                if !self.skip.contains(&relative) {
-                    self.folder(&relative)?;
-                }
+            let plainly = plain(&relative);
+            if self.skip.contains(&plainly) {
+                self.skipped.insert(plainly);
+            } else if meta.is_dir() {
+                self.folder(&relative)?;
             } else if meta.is_file()
                 && !IGNORED_FILES.iter().any(|i| name.eq_ignore_ascii_case(i))
                 && !name.to_string_lossy().ends_with(PARTIAL)
@@ -186,11 +188,27 @@ fn update_one(from: &Path, to_root: &Path, todo: &Todo, stamp: &str, progress: &
     }
 }
 
-fn run_step(label: &str, from: &Path, to: &Path, skip: &[PathBuf], stamp: &str, progress: &Progress) -> Result<StepReport, String> {
+fn run_step(backup: &Backup, skip: &HashSet<String>, stamp: &str, progress: &Progress) -> Result<StepReport, String> {
+    let Backup { from, to, .. } = backup;
+    for folder in [from, to] {
+        reach(folder, backup.wait(folder), progress)??;
+    }
+    let label = format!("To {}", to.display());
     progress.start(format!("{label}: looking for changes"), 0);
-    let mut scan = Scan { from, to, skip, progress, todo: Vec::new(), errors: Vec::new() };
+    let mut scan =
+        Scan { from, to, skip, skipped: HashSet::new(), progress, todo: Vec::new(), errors: Vec::new() };
     scan.folder(Path::new(""))?;
-    let (todo, errors) = (scan.todo, scan.errors);
+    let (todo, errors, skipped) = (scan.todo, scan.errors, scan.skipped);
+    // A misspelled name would send a folder where it must not go.
+    for folder in &backup.exclude {
+        if !skipped.iter().any(|s| below(Path::new(&plain(folder)), Path::new(s)).is_some()) {
+            return Err(format!(
+                "{} should be left out, but isn't in {}. Check its name under Folders",
+                folder.display(),
+                from.display()
+            ));
+        }
+    }
     let bytes: u64 = todo.iter().map(|t| t.size).sum();
     check_space(to, bytes)?;
 
@@ -212,40 +230,51 @@ fn run_step(label: &str, from: &Path, to: &Path, skip: &[PathBuf], stamp: &str, 
     Ok(report)
 }
 
-pub fn backup(settings: &Settings, progress: &Progress) -> Result<BackupReport, String> {
-    let Places { library, hard_disk, nas } = settings.places()?;
-    // Wakes the NAS now, so that it's ready when the first step is done. Whether it
-    // answers yet doesn't matter: that step is worth doing either way.
-    let _ = std::thread::spawn({
-        let nas = nas.drive.clone();
-        move || fs::read_dir(nas).is_ok()
-    });
-    for dir in [&library, &hard_disk.drive] {
-        if !dir.is_dir() {
-            return Err(format!("Can't find {}. Nothing was backed up.", dir.display()));
+/// Everything that stays out of any backup: photos that aren't filed yet, the year
+/// that isn't sorted, and versions that were set aside.
+fn always_left_out(settings: &Settings) -> Vec<PathBuf> {
+    let copies = settings.library_copies();
+    let mut paths: Vec<PathBuf> = settings.library.iter().map(|l| l.join(IMPORT_FOLDER)).collect();
+    if let Some(year) = settings.left_out_year() {
+        for library in settings.library.iter().chain(copies.iter().map(|c| &c.library)) {
+            paths.extend((1..=12).map(|month| library.join(format!("{year}_{month:02}"))));
         }
     }
-    let months: Vec<PathBuf> = settings
-        .left_out_year()
-        .into_iter()
-        .flat_map(|y| (1..=12).map(move |m| PathBuf::from(format!("{y}_{m:02}"))))
-        .collect();
+    paths.extend(settings.backups.iter().map(|b| b.to.join(REPLACED)));
+    paths
+}
+
+/// Run every backup in order. One that fails doesn't stop the next: what it can still
+/// bring to safety is worth copying.
+pub fn backup(settings: &Settings, progress: &Progress) -> Result<BackupReport, String> {
+    settings.check_folders()?;
+    if settings.backups.is_empty() {
+        return Err("Add a backup first, under Folders.".into());
+    }
+    progress.check()?;
+    // Wakes network drives now, so that they're ready when their turn comes. Whether
+    // they answer yet doesn't matter.
+    for b in settings.backups.iter().filter(|b| !b.wait(&b.to).is_zero()) {
+        let to = b.to.clone();
+        std::thread::spawn(move || fs::read_dir(to).is_ok());
+    }
+    let left_out = always_left_out(settings);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H%M%S").to_string();
     let mut report = BackupReport::default();
-
-    let mut skip = months.clone();
-    skip.push(IMPORT_FOLDER.into());
-    let copy = &hard_disk.library;
-    fs::create_dir_all(copy).map_err(|e| format!("Can't create {}: {e}", copy.display()))?;
-    report.local = run_step(&format!("To {}", copy.display()), &library, copy, &skip, &stamp, progress)?;
-
-    match settings.reach_nas(&nas.drive, progress)? {
-        Ok(()) => {
-            let mut skip = months;
-            skip.push(REPLACED.into());
-            report.nas = Some(run_step("To the NAS", copy, &nas.library, &skip, &stamp, progress)?);
-        }
-        Err(e) => report.nas_problem = Some(e),
+    for b in &settings.backups {
+        let skip: HashSet<String> = left_out
+            .iter()
+            .filter_map(|p| below(p, &b.from))
+            .chain(b.exclude.iter().cloned())
+            .map(|p| plain(&p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let step = match run_step(b, &skip, &stamp, progress) {
+            Ok(step) => step,
+            Err(_) if progress.is_stopped() => return Err(STOPPED.into()),
+            Err(e) => StepReport { problem: Some(e), ..Default::default() },
+        };
+        report.steps.push(StepReport { to: b.to.clone(), ..step });
     }
     Ok(report)
 }

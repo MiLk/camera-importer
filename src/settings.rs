@@ -3,27 +3,24 @@
 //! Nothing here has a default folder: they are chosen in the window, or in the file.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::progress::Progress;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Where photos are filed by date. This is also what gets backed up.
+    /// Where photos are filed by date.
     pub library: Option<PathBuf>,
     /// Where the memory card shows up, if it always has the same place.
     pub card: Option<PathBuf>,
-    /// The library is backed up to a folder of the same name in `hard_disk`, and
-    /// from there to one in `nas`.
-    pub hard_disk: Option<PathBuf>,
-    pub nas: Option<PathBuf>,
-    /// How long to keep trying to reach the NAS, which may have to wake up.
-    pub nas_wait_seconds: u64,
-    /// A year that isn't sorted yet, left out of the backup unless included.
+    /// Run one after the other, so that one can carry on from where another ends.
+    pub backups: Vec<Backup>,
+    /// A year of the library that isn't sorted yet, left out of the backups unless
+    /// included.
     pub unsorted_year: Option<i32>,
     pub include_unsorted: bool,
     pub last_backup: Option<LastBackup>,
@@ -36,47 +33,84 @@ pub struct LastBackup {
     pub without_year: Option<i32>,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            library: None,
-            card: None,
-            hard_disk: None,
-            nas: None,
-            nas_wait_seconds: 90,
-            unsorted_year: None,
-            include_unsorted: false,
-            last_backup: None,
-        }
+/// Copying what is new in one folder to another.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// Folders inside `from` that stay out of `to`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<PathBuf>,
+    /// How long to keep trying to reach the folders. Without it, a network folder
+    /// gets time to wake up, and any other has to be there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u64>,
+}
+
+impl Backup {
+    pub fn wait(&self, folder: &Path) -> Duration {
+        let network = folder.to_string_lossy().replace('\\', "/").starts_with("//");
+        Duration::from_secs(self.wait_seconds.unwrap_or(if network { NETWORK_WAIT_SECONDS } else { 0 }))
+    }
+
+    fn leaves_out(&self, relative: &Path) -> bool {
+        self.exclude.iter().any(|e| below(relative, e).is_some())
     }
 }
 
-/// One backup of the library.
+const NETWORK_WAIT_SECONDS: u64 = 90;
+
+/// A copy of the library made by a backup.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Copy {
-    /// The folder that was chosen. If it isn't there, the drive isn't either.
+pub struct LibraryCopy {
+    /// Where that backup writes. If it isn't there, the drive isn't either.
     pub drive: PathBuf,
-    /// The library's copy inside it.
     pub library: PathBuf,
+    pub wait: Duration,
 }
 
-/// Everything a backup or a card check needs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Places {
-    pub library: PathBuf,
-    pub hard_disk: Copy,
-    pub nas: Copy,
+/// A path to compare with others: Windows ignores case, and takes both slashes.
+pub(crate) fn plain(p: &Path) -> String {
+    let parts = p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase().replace('\\', "/"));
+    parts.collect::<Vec<_>>().join("/")
 }
 
-/// Whether two folders are the same or one holds the other, going by their names.
-/// It doesn't look at the drives, which may be asleep.
+/// The rest of `p` if it is `base` or inside it, going by their names. It doesn't
+/// look at the drives, which may be asleep.
+pub(crate) fn below(p: &Path, base: &Path) -> Option<PathBuf> {
+    let mut parts = p.components();
+    for b in base.components() {
+        if plain(Path::new(&parts.next()?)) != plain(Path::new(&b)) {
+            return None;
+        }
+    }
+    Some(parts.as_path().to_path_buf())
+}
+
 fn overlap(a: &Path, b: &Path) -> bool {
-    let plain = |p: &Path| {
-        let p = p.to_string_lossy().to_lowercase().replace('\\', "/");
-        format!("{}/", p.trim_end_matches('/'))
-    };
-    let (a, b) = (plain(a), plain(b));
-    a.starts_with(&b) || b.starts_with(&a)
+    below(a, b).is_some() || below(b, a).is_some()
+}
+
+/// Joining an empty path would add a slash.
+fn join(base: &Path, relative: &Path) -> PathBuf {
+    if relative.as_os_str().is_empty() { base.to_path_buf() } else { base.join(relative) }
+}
+
+/// Wait until a folder answers. The inner error says why it didn't; the outer one
+/// means the job was stopped.
+pub fn reach(folder: &Path, wait: Duration, progress: &Progress) -> Result<Result<(), String>, String> {
+    let start = Instant::now();
+    loop {
+        progress.check()?;
+        // Listing it, not just asking whether it exists, also proves access.
+        let Err(e) = fs::read_dir(folder) else { return Ok(Ok(())) };
+        if start.elapsed() >= wait {
+            return Ok(Err(format!("{}: {e}", folder.display())));
+        }
+        progress.start(format!("Waiting for {}", folder.display()), 0);
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 impl Settings {
@@ -110,65 +144,93 @@ impl Settings {
         self.library.as_deref().ok_or_else(|| "Choose the photo library first.".to_string())
     }
 
-    /// The library's folder inside a backup drive.
-    pub fn copy_in(&self, drive: &Path) -> Option<PathBuf> {
-        Some(drive.join(self.library.as_ref()?.file_name()?))
-    }
-
-    /// What is wrong with the folders that are set, if anything.
+    /// What is wrong with the folders and backups that are set, if anything.
     pub fn check_folders(&self) -> Result<(), String> {
-        for folder in [&self.library, &self.card, &self.hard_disk, &self.nas].into_iter().flatten() {
-            if !folder.is_absolute() {
+        let backups = self.backups.iter().flat_map(|b| [&b.from, &b.to]);
+        for folder in self.library.iter().chain(&self.card).chain(backups) {
+            if !folder.is_absolute() || folder.components().any(|c| c == Component::ParentDir) {
                 return Err(format!("{} has to be a full path, with its drive.", folder.display()));
             }
         }
-        let Some(library) = &self.library else { return Ok(()) };
-        if library.file_name().is_none() {
-            return Err("The photo library has to be a folder, not a whole drive.".into());
-        }
-        let copy = |drive: &Option<PathBuf>| self.copy_in(drive.as_deref()?);
-        let folders: Vec<PathBuf> =
-            [Some(library.clone()), copy(&self.hard_disk), copy(&self.nas)].into_iter().flatten().collect();
-        for (i, a) in folders.iter().enumerate() {
-            if let Some(b) = folders[i + 1..].iter().find(|b| overlap(a, b)) {
-                return Err(format!(
-                    "{} and {} overlap. The library and its backups need separate folders.",
-                    a.display(),
-                    b.display()
-                ));
+        for (i, backup) in self.backups.iter().enumerate() {
+            let (from, to) = (&backup.from, &backup.to);
+            if overlap(from, to) {
+                return Err(format!("{} and {} overlap, so one can't be a backup of the other.", from.display(), to.display()));
+            }
+            for own in self.library.iter().chain(&self.card) {
+                if overlap(to, own) {
+                    return Err(format!("A backup to {} could replace originals in {}.", to.display(), own.display()));
+                }
+            }
+            for earlier in &self.backups[..i] {
+                if overlap(to, &earlier.from) {
+                    return Err(format!(
+                        "The backup to {} has to come before the one from {}.",
+                        to.display(),
+                        earlier.from.display()
+                    ));
+                }
+                if overlap(to, &earlier.to) {
+                    return Err(format!("Two backups can't both write to {}.", to.display()));
+                }
+            }
+            for folder in &backup.exclude {
+                let inside = folder.components().all(|c| matches!(c, Component::Normal(_)));
+                if !inside || folder.as_os_str().is_empty() {
+                    return Err(format!("{:?} can't be left out: name a folder inside {}.", folder, from.display()));
+                }
             }
         }
         Ok(())
     }
 
-    /// The library and both backups. One that isn't set is an error, so that a job
-    /// never succeeds with fewer copies than expected.
-    pub fn places(&self) -> Result<Places, String> {
-        let library = self.library()?.to_path_buf();
-        let copy = |drive: &Option<PathBuf>, what: &str| {
-            let drive = drive.clone().ok_or_else(|| format!("Choose the backup folder on {what} first."))?;
-            let library = drive.join(library.file_name().unwrap_or_default());
-            Ok::<_, String>(Copy { drive, library })
-        };
-        let (hard_disk, nas) = (copy(&self.hard_disk, "the hard disk")?, copy(&self.nas, "the NAS")?);
-        Ok(Places { library, hard_disk, nas })
+    /// Add a backup where it fits: before those that carry on from it, or else last.
+    pub fn add_backup(&mut self, backup: Backup) -> Result<(), String> {
+        let mut problem = Ok(());
+        for at in (0..=self.backups.len()).rev() {
+            self.backups.insert(at, backup.clone());
+            let checked = self.check_folders();
+            if checked.is_ok() {
+                return Ok(());
+            }
+            self.backups.remove(at);
+            // The first one is about the place where it would normally go.
+            problem = problem.and(checked);
+        }
+        problem
     }
 
-    /// Wait until the NAS answers. The inner error says why it didn't; the outer one
-    /// means the job was stopped.
-    pub fn reach_nas(&self, nas: &Path, progress: &Progress) -> Result<Result<(), String>, String> {
-        let start = Instant::now();
-        let limit = Duration::from_secs(self.nas_wait_seconds);
-        loop {
-            progress.check()?;
-            // Listing it, not just asking whether it exists, also proves access.
-            let Err(e) = fs::read_dir(nas) else { return Ok(Ok(())) };
-            if start.elapsed() >= limit {
-                return Ok(Err(format!("{}: {e}", nas.display())));
+    /// Keep a folder out of one of the backups.
+    pub fn leave_out(&mut self, backup: &Backup, folder: &Path) -> Result<(), String> {
+        let found = self.backups.iter_mut().find(|b| *b == backup);
+        let backup = found.ok_or("That backup has changed meanwhile.")?;
+        match below(folder, &backup.from).filter(|f| !f.as_os_str().is_empty()) {
+            Some(relative) if backup.leaves_out(&relative) => Ok(()),
+            Some(relative) => {
+                backup.exclude.push(relative);
+                Ok(())
             }
-            progress.start("Waiting for the NAS", 0);
-            std::thread::sleep(Duration::from_secs(1));
+            None => Err(format!("{} isn't inside {}.", folder.display(), backup.from.display())),
         }
+    }
+
+    /// Where the backups bring the library, following one after the other.
+    pub fn library_copies(&self) -> Vec<LibraryCopy> {
+        let mut copies: Vec<LibraryCopy> = Vec::new();
+        for backup in &self.backups {
+            let known = self.library.iter().chain(copies.iter().map(|c| &c.library));
+            let new: Vec<LibraryCopy> = known
+                .filter_map(|library| below(library, &backup.from))
+                .filter(|relative| !backup.leaves_out(relative))
+                .map(|relative| LibraryCopy {
+                    drive: backup.to.clone(),
+                    library: join(&backup.to, &relative),
+                    wait: backup.wait(&backup.to),
+                })
+                .collect();
+            copies.extend(new);
+        }
+        copies
     }
 
     pub fn left_out_year(&self) -> Option<i32> {
