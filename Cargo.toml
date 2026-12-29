@@ -7,11 +7,26 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-chrono = "0.4.45"
-rexif = "0.7.5"
+chrono = "0.4.46"
+fast_image_resize = "6.2.0"
+fs4 = "1.1.1"
+futures-channel = "0.3.34"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [profile.dev]
 opt-level = 0
 
+# Decoding photos is far too slow without this, even while developing.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
+
+[dev-dependencies]
+rexif = "0.7.6"
