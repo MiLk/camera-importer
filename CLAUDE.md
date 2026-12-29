@@ -67,6 +67,7 @@ out of code, tests, documentation and commit messages. Use made-up ones.
   `NAME.copying`, reads that back to compare it, then renames it.
 - `src/settings.rs`: the folders, and checking that they make sense.
 - `src/backup.rs`: running the backups. `src/card.rs`: the card check.
+- `src/log.rs`: every job's start and end, in a `.log` file next to the settings file.
 - `src/progress.rs`: progress and stop flag, shared with the window.
 - `src/awake.rs`: stops Windows from sleeping during a job.
 - `src/lib.rs`, `src/raf.rs`: file walking and capture dates, reading only the

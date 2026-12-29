@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use camera_importer::backup::{backup, BackupReport};
 use camera_importer::card::check;
 use camera_importer::import::import;
+use camera_importer::log::{log_path, Run};
 use camera_importer::progress::{Progress, STOPPED};
 use camera_importer::settings::{Backup, Settings};
 
@@ -294,6 +295,30 @@ fn folders_start_empty_and_are_kept_in_the_file() {
     // A misspelled name is an error rather than a folder that silently isn't used.
     fs::write(&path, br#"{"libary": "x"}"#).unwrap();
     assert!(Settings::load(&path).is_err());
+}
+
+#[test]
+fn every_run_is_logged_from_its_start() {
+    let d = Drives::new("log");
+    let settings = d.at("app/settings.json");
+    let read = || fs::read_to_string(log_path(&settings)).unwrap();
+    let first = Run::start(&settings, "Backup");
+    assert!(read().ends_with("  Backup: started\n"));
+    first.finish("All good.", &[]).unwrap();
+    // Closed halfway: it has no end.
+    drop(Run::start(&settings, "Import"));
+    Run::start(&settings, "Check").finish("Not safe.", &["Missing: a.jpg".into()]).unwrap();
+
+    let log = read();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 6);
+    assert!(lines[1].ends_with("  Backup: ended after 0 s. All good."));
+    assert!(lines[2].ends_with("  Import: started") && lines[3].ends_with("  Check: started"));
+    assert_eq!(lines[5], "    Missing: a.jpg");
+
+    // A log that can't be written is reported at the end, but stops nothing.
+    d.put("file", b"not a folder");
+    assert!(Run::start(&d.at("file/settings.json"), "Backup").finish("Done.", &[]).is_err());
 }
 
 #[test]

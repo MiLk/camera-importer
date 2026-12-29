@@ -11,6 +11,7 @@ pub mod copy;
 pub mod import;
 pub mod jpeg;
 pub mod library;
+pub mod log;
 mod mov;
 pub mod progress;
 mod raf;

@@ -121,6 +121,12 @@ With `unsorted_year`, that year of the library is left out of the backups until 
 its box in the window. `wait_seconds` is how long to wait for a drive that is asleep: 90
 by default for a network folder, 0 for others.
 
+## Log
+
+Every import, export, backup and card check is written to `settings.log`, next to the
+settings file, with the files that couldn't be copied. **Log** in the window opens it. A
+run that has a start but no end was interrupted, for example because the app was closed.
+
 ## What it handles
 
 - `.JPG`, `.RAF` and `.MOV` files, in upper or lower case. Other files stay where

@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use camera_importer::awake::StayAwake;
+use camera_importer::log::Run;
 use camera_importer::progress::Progress;
 use camera_importer::settings::Settings;
 use camera_importer::{backup, card, import};
@@ -69,30 +70,54 @@ fn run_import(folder: Option<&Path>, settings_path: &Path) -> Result<bool, Strin
     let root = settings.library()?;
     let source = &folder.map_or_else(|| import::import_folder(root), Path::to_path_buf);
     println!("Importing from {}...", source.display());
-    let report = import::import(source, root, &Progress::default())?;
-    println!("{}", ui::describe_import(&report));
-    for (path, why) in &report.left {
-        println!("Not imported: {} ({why})", path.display());
-    }
-    Ok(report.left.is_empty())
+    let run = Run::start(settings_path, ui::import_name(source));
+    let result = import::import(source, root, &Progress::default());
+    finish(run, result, |report| {
+        (ui::describe_import(report), ui::import_details(report), report.left.is_empty())
+    })
 }
 
 fn run_backup(settings_path: &Path) -> Result<bool, String> {
     let _awake = StayAwake::new();
     let settings = Settings::load(settings_path)?;
     println!("Backing up...");
-    let report = backup::backup(&settings, &Progress::default())?;
-    println!("{}", ui::describe_backup(&report, settings.left_out_year()));
-    for e in report.steps.iter().flat_map(|s| &s.errors) {
-        println!("Not copied: {e}");
-    }
-    Ok(report.is_complete())
+    let run = Run::start(settings_path, ui::BACKUP_NAME);
+    let result = backup::backup(&settings, &Progress::default());
+    finish(run, result, |report| {
+        let text = ui::describe_backup(report, settings.left_out_year());
+        (text, ui::backup_details(report), report.is_complete())
+    })
 }
 
 fn run_check(folder: &Path, settings_path: &Path) -> Result<bool, String> {
     let _awake = StayAwake::new();
     println!("Comparing every file. This can take a while...");
-    let report = card::check(folder, &Settings::load(settings_path)?, &Progress::default())?;
-    println!("{}", ui::describe_card(&report));
-    Ok(report.safe_to_format())
+    let settings = Settings::load(settings_path)?;
+    let run = Run::start(settings_path, ui::check_name(folder));
+    let result = card::check(folder, &settings, &Progress::default());
+    finish(run, result, |report| {
+        (ui::describe_card(report), ui::card_details(report), report.safe_to_format())
+    })
+}
+
+/// Print and log how a job went. `describe` gives a summary, the details, and whether
+/// all is well.
+fn finish<T>(
+    run: Run,
+    result: Result<T, String>,
+    describe: impl FnOnce(&T) -> (String, Vec<String>, bool),
+) -> Result<bool, String> {
+    let (text, details, good) = match &result {
+        Ok(report) => describe(report),
+        Err(e) => (e.clone(), Vec::new(), false),
+    };
+    if let Err(e) = run.finish(&text, &details) {
+        eprintln!("{e}");
+    }
+    result?;
+    println!("{text}");
+    for line in details {
+        println!("{line}");
+    }
+    Ok(good)
 }

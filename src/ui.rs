@@ -13,6 +13,7 @@ use camera_importer::card::{self, CardReport};
 use camera_importer::import::{self, ImportReport, Waiting};
 use camera_importer::jpeg;
 use camera_importer::library::{self, Choice, Day, DaySummary, ExportReport, Mark};
+use camera_importer::log::{log_path, Run};
 use camera_importer::progress::{Progress, STOPPED};
 use camera_importer::settings::{Backup, LastBackup, Settings};
 use camera_importer::PHOTO_START;
@@ -146,6 +147,8 @@ struct Job {
 
 struct Notice {
     text: String,
+    /// More for the log than fits the window.
+    details: Vec<String>,
     error: bool,
     /// Offer to open this folder.
     folder: Option<PathBuf>,
@@ -153,7 +156,7 @@ struct Notice {
 
 impl Notice {
     fn new(text: impl Into<String>, error: bool) -> Self {
-        Self { text: text.into(), error, folder: None }
+        Self { text: text.into(), details: Vec::new(), error, folder: None }
     }
 }
 
@@ -564,8 +567,10 @@ impl ImporterView {
     }
 
     /// Run `work` off the UI thread, showing its progress, then hand over its result.
+    /// Its start and end go in the log under `name`.
     fn start_job<T: Send + 'static>(
         &mut self,
+        name: String,
         unit: Unit,
         cx: &mut Context<Self>,
         work: impl FnOnce(&Progress) -> Result<T, String> + Send + 'static,
@@ -577,6 +582,7 @@ impl ImporterView {
         let progress = Arc::new(Progress::default());
         self.job = Some(Job { unit, progress: progress.clone() });
         self.notice = None;
+        let run = Run::start(&self.settings_path, name);
         // Its own thread: a backup can take hours, and keeps the computer awake.
         let (send, receive) = futures_channel::oneshot::channel();
         std::thread::spawn(move || {
@@ -589,11 +595,15 @@ impl ImporterView {
             });
             this.update(cx, |this, cx| {
                 this.job = None;
-                this.notice = Some(match result {
+                let mut notice = match result {
                     Ok(value) => finish(this, value),
                     Err(e) if e == STOPPED => Notice::new("Stopped. Files already copied stay.", false),
                     Err(e) => Notice::new(e, true),
-                });
+                };
+                if let Err(e) = run.finish(&notice.text, &notice.details) {
+                    notice.text += &format!(" {e}");
+                }
+                this.notice = Some(notice);
                 this.refresh_days(cx);
                 cx.notify();
             })
@@ -723,11 +733,13 @@ impl ImporterView {
         let source = source.unwrap_or_else(|| import::import_folder(&root));
         let folder = source.clone();
         self.start_job(
+            import_name(&source),
             Unit::Bytes,
             cx,
             move |progress| import::import(&source, &root, progress),
             move |_, report| Notice {
                 text: describe_import(&report),
+                details: import_details(&report),
                 error: false,
                 folder: (!report.left.is_empty()).then_some(folder),
             },
@@ -737,10 +749,14 @@ impl ImporterView {
     fn start_card_check(&mut self, card: PathBuf, cx: &mut Context<Self>) {
         let settings = self.settings.clone();
         self.start_job(
+            check_name(&card),
             Unit::Bytes,
             cx,
             move |progress| card::check(&card, &settings, progress),
-            |_, report| Notice::new(describe_card(&report), !report.safe_to_format()),
+            |_, report| Notice {
+                details: card_details(&report),
+                ..Notice::new(describe_card(&report), !report.safe_to_format())
+            },
         );
     }
 
@@ -748,12 +764,14 @@ impl ImporterView {
         let settings = self.settings.clone();
         let left_out = settings.left_out_year();
         self.start_job(
+            BACKUP_NAME.into(),
             Unit::Bytes,
             cx,
             move |progress| backup::backup(&settings, progress),
             move |this, report| {
                 let mut notice =
                     Notice::new(describe_backup(&report, left_out), !report.is_complete());
+                notice.details = backup_details(&report);
                 if report.is_complete() {
                     let when = chrono::Local::now().format("%-d %b %Y, %H:%M").to_string();
                     let last = LastBackup { when, without_year: left_out };
@@ -787,6 +805,7 @@ impl ImporterView {
         }
         let (path, folder) = (day.path.clone(), day.export_dir());
         self.start_job(
+            format!("Export of {}", day.date),
             Unit::Files,
             cx,
             move |progress| library::export(&path, &picks, progress),
@@ -815,7 +834,7 @@ impl ImporterView {
                 if let Some(first) = report.errors.first() {
                     text += &format!(" {} failed. First one: {first}", report.errors.len());
                 }
-                Notice { text, error: !report.errors.is_empty(), folder: Some(folder) }
+                Notice { text, error: !report.errors.is_empty(), folder: Some(folder), details: report.errors }
             },
         );
     }
@@ -1044,10 +1063,18 @@ impl ImporterView {
                 button("backup", "Back up now", idle)
                     .on_click(cx.listener(|this, _, _, cx| this.start_backup(cx))),
             )
-            .child(button("folders", "Folders...", idle).on_click(cx.listener(|this, _, _, cx| {
-                this.choosing_folders = this.job.is_none();
-                cx.notify();
-            })));
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button("folders", "Folders...", idle).on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_folders = this.job.is_none();
+                        cx.notify();
+                    })))
+                    .children(Some(log_path(&self.settings_path)).filter(|log| log.exists()).map(|log| {
+                        button("log", "Log", true).on_click(move |_, _, cx| cx.open_with_system(&log))
+                    })),
+            );
 
         let mut list = div().id("days").flex_1().min_h_0().overflow_y_scroll().pb_3();
         if self.days.is_empty() {
@@ -1224,6 +1251,7 @@ impl ImporterView {
                         this.add_backup(cx)
                     }
                 })))
+                .child(muted(format!("Saved in {}", self.settings_path.display())))
                 .child(button("folders-done", "Done", true).on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus, cx);
                     this.choosing_folders = false;
@@ -1504,6 +1532,39 @@ impl ImporterView {
         }
         None
     }
+}
+
+pub const BACKUP_NAME: &str = "Backup";
+
+pub fn import_name(source: &Path) -> String {
+    format!("Import from {}", source.display())
+}
+
+pub fn check_name(card: &Path) -> String {
+    format!("Check of {}", card.display())
+}
+
+pub fn import_details(report: &ImportReport) -> Vec<String> {
+    report.left.iter().map(|(path, why)| format!("Not imported: {} ({why})", path.display())).collect()
+}
+
+pub fn backup_details(report: &BackupReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for step in &report.steps {
+        let to = step.to.display();
+        lines.extend(step.errors.iter().map(|e| format!("Not copied to {to}: {e}")));
+        lines.extend(step.set_aside.iter().map(|p| format!("Different version set aside: {}", p.display())));
+    }
+    lines
+}
+
+pub fn card_details(report: &CardReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for place in &report.places {
+        lines.extend(place.missing.iter().map(|f| format!("Missing or different in {}: {f}", place.name)));
+    }
+    lines.extend(report.undated.iter().map(|f| format!("No readable date: {f}")));
+    lines
 }
 
 pub fn describe_import(report: &ImportReport) -> String {
