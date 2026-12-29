@@ -5,7 +5,7 @@ use camera_importer::awake::StayAwake;
 use camera_importer::log::Run;
 use camera_importer::progress::Progress;
 use camera_importer::settings::Settings;
-use camera_importer::{backup, card, import};
+use camera_importer::{backup, card, describe, import};
 
 mod ui;
 
@@ -70,10 +70,10 @@ fn run_import(folder: Option<&Path>, settings_path: &Path) -> Result<bool, Strin
     let root = settings.library()?;
     let source = &folder.map_or_else(|| import::import_folder(root), Path::to_path_buf);
     println!("Importing from {}...", source.display());
-    let run = Run::start(settings_path, ui::import_name(source));
+    let run = Run::start(settings_path, describe::import_name(source));
     let result = import::import(source, root, &Progress::default());
     finish(run, result, |report| {
-        (ui::describe_import(report), ui::import_details(report), report.left.is_empty())
+        (describe::describe_import(report), describe::import_details(report), report.left.is_empty())
     })
 }
 
@@ -81,11 +81,11 @@ fn run_backup(settings_path: &Path) -> Result<bool, String> {
     let _awake = StayAwake::new();
     let settings = Settings::load(settings_path)?;
     println!("Backing up...");
-    let run = Run::start(settings_path, ui::BACKUP_NAME);
+    let run = Run::start(settings_path, describe::BACKUP_NAME);
     let result = backup::backup(&settings, &Progress::default());
     finish(run, result, |report| {
-        let text = ui::describe_backup(report, settings.left_out_year());
-        (text, ui::backup_details(report), report.is_complete())
+        let text = describe::describe_backup(report, settings.left_out_year());
+        (text, describe::backup_details(report), report.is_complete())
     })
 }
 
@@ -93,10 +93,10 @@ fn run_check(folder: &Path, settings_path: &Path) -> Result<bool, String> {
     let _awake = StayAwake::new();
     println!("Comparing every file. This can take a while...");
     let settings = Settings::load(settings_path)?;
-    let run = Run::start(settings_path, ui::check_name(folder));
+    let run = Run::start(settings_path, describe::check_name(folder));
     let result = card::check(folder, &settings, &Progress::default());
     finish(run, result, |report| {
-        (ui::describe_card(report), ui::card_details(report), report.safe_to_format())
+        (describe::describe_card(report), describe::card_details(report), report.safe_to_format())
     })
 }
 

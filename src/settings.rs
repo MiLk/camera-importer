@@ -54,6 +54,17 @@ impl Backup {
         Duration::from_secs(self.wait_seconds.unwrap_or(if network { NETWORK_WAIT_SECONDS } else { 0 }))
     }
 
+    /// The longest it waits for one of its folders.
+    pub fn longest_wait(&self) -> Duration {
+        self.wait(&self.from).max(self.wait(&self.to))
+    }
+
+    /// Wait for a drive that is asleep, or not. A NAS behind a drive letter looks like
+    /// any other drive, so it has to be told.
+    pub fn set_waiting(&mut self, wait: bool) {
+        self.wait_seconds = Some(if wait { NETWORK_WAIT_SECONDS } else { 0 });
+    }
+
     fn leaves_out(&self, relative: &Path) -> bool {
         self.exclude.iter().any(|e| below(relative, e).is_some())
     }
@@ -231,6 +242,11 @@ impl Settings {
             copies.extend(new);
         }
         copies
+    }
+
+    /// Whether there are backups, but none of the photo library.
+    pub fn backups_miss_library(&self) -> bool {
+        self.library.is_some() && !self.backups.is_empty() && self.library_copies().is_empty()
     }
 
     pub fn left_out_year(&self) -> Option<i32> {

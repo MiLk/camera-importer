@@ -57,28 +57,32 @@ out of code, tests, documentation and commit messages. Use made-up ones.
   the full size only while zoomed. Images that leave that set are released with
   `cx.drop_image`, otherwise they stay in GPU memory.
 - `src/library.rs`: listing days, `selection.json`, exporting.
-- `src/import.rs`: moving files into date folders. A JPG and RAF with the same
-  stem (ignoring case) in the same folder share one date.
+- `src/import.rs`: moving files into date folders. For a card, `is_imported` compares
+  samples of files that are there already, as reading them all would take too long.
 - `src/jpeg.rs`: decoding, resizing, orientation, the exposure curve, and copying
   EXIF to exports.
 - `src/mov.rs`: the recording date of a video, from the EXIF-style table Fujifilm
   puts in `moov/udta/MVTG`. Don't use `mvhd`: it can be local time or UTC.
 - `src/copy.rs`: `copy_checked`, the only way files are copied. It writes to
-  `NAME.copying`, reads that back to compare it, then renames it.
+  `NAME.copying`, reads that back to compare it, then renames it. `DriveReader` reads
+  copies past Windows' own memory, and the ordinary way where a drive can't do that.
 - `src/settings.rs`: the folders, and checking that they make sense.
 - `src/backup.rs`: running the backups. `src/card.rs`: the card check.
 - `src/log.rs`: every job's start and end, in a `.log` file next to the settings file.
+- `src/describe.rs`: what the window, the terminal and the log say about each job.
 - `src/progress.rs`: progress and stop flag, shared with the window.
 - `src/awake.rs`: stops Windows from sleeping during a job.
 - `src/lib.rs`, `src/raf.rs`: file walking and capture dates, reading only the
   start of each file. A RAF's date is in its embedded JPEG (offset/length are
-  big-endian u32s at 84/88).
+  big-endian u32s at 84/88). `shot_dates` gives a JPG and RAF with the same stem
+  (ignoring case) in the same folder one date, for the import and the card check alike.
 
 ## Rules to keep
 
 - Never modify, delete or overwrite an original. Import refuses to replace a
   file that has different content. Export only replaces files it wrote itself,
-  when their exposure changed; `exported.json` in the day's folder records them.
+  when their exposure changed; `exported.json` in the day's folder records them,
+  after each photo, so that an interrupted export still knows its own.
 - Marks and exposure are saved to `selection.json` in the day's folder on every
   key press. A file that can't be parsed is an error, never replaced with an
   empty one. An entry is `"pick"`, `"reject"` or `{"mark": ..., "exposure": ...}`.
@@ -91,12 +95,18 @@ out of code, tests, documentation and commit messages. Use made-up ones.
 - `Settings::check_folders` refuses backups that could harm originals: into the
   library or the card, into a folder an earlier backup reads, or two into one folder.
 - One backup failing doesn't stop the next, but then the whole isn't complete.
+- A backup that fails or is stopped halfway still reports what it did. If a drive is
+  gone it gives up, rather than trying every other file.
+- Backup never follows links. They are errors, unless they are left out.
 - The card check finds the copies with `Settings::library_copies`, which follows the
-  library through the backups. Without any, a card is never safe.
+  library through the backups. Without any, a card is never safe. It refuses the library
+  and its copies, which would be compared with themselves.
 - A NAS may be asleep: `settings::reach` keeps trying before giving up.
 - A missing drive is an error or an incomplete backup, never a success.
 - `unsorted_year`, if set, is left out of the backups unless its box is ticked.
 - A settings file that can't be read is an error, and is never saved over.
+- In the window, how a job went (`result`) stays until it's closed or another job
+  starts. Only a `notice` goes away with the next action.
 - Exposure is only applied on screen and to exports.
 - Only `.JPG`, `.RAF` and `.MOV` are imported, in upper or lower case. Other
   files, and files without a readable date, stay where they are and are reported.

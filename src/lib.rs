@@ -1,13 +1,18 @@
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
 
+use crate::progress::Progress;
+
 pub mod awake;
 pub mod backup;
 pub mod card;
 pub mod copy;
+pub mod describe;
 pub mod import;
 pub mod jpeg;
 pub mod library;
@@ -23,6 +28,10 @@ pub const PHOTO_START: u64 = 256 * 1024;
 /// Folders Windows keeps on every drive. They can't be read, and hold no photos.
 const SYSTEM_DIRS: [&str; 2] = ["System Volume Information", "$RECYCLE.BIN"];
 
+pub(crate) fn is_system_dir(name: &OsStr) -> bool {
+    SYSTEM_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
+}
+
 /// Every file in `dir` and its subfolders, in order.
 pub fn collect_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
@@ -30,7 +39,7 @@ pub fn collect_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in entries {
         if entry.file_type()?.is_dir() {
-            if !SYSTEM_DIRS.iter().any(|d| entry.file_name().eq_ignore_ascii_case(d)) {
+            if !is_system_dir(&entry.file_name()) {
                 files.append(&mut collect_files(&entry.path())?);
             }
         } else {
@@ -70,6 +79,29 @@ pub fn taken_at(p: &Path) -> Result<NaiveDateTime, String> {
     };
     NaiveDateTime::parse_from_str(text.trim_matches(char::from(0)).trim(), "%Y:%m:%d %H:%M:%S")
         .map_err(|e| format!("Bad date {text:?}: {e}"))
+}
+
+/// A photo or video, and when it was taken or why that can't be told.
+pub(crate) type Dated = (PathBuf, Result<NaiveDateTime, String>);
+
+/// The date each photo and video is filed under. A JPG and RAF of the same shot stay
+/// together, so they share one date, even if their names differ in case.
+pub(crate) fn shot_dates(shots: Vec<PathBuf>, progress: &Progress) -> Result<Vec<Dated>, String> {
+    progress.start("Reading dates", shots.len() as u64);
+    let mut groups: BTreeMap<(PathBuf, OsString), Vec<PathBuf>> = BTreeMap::new();
+    for shot in shots {
+        let dir = shot.parent().unwrap_or(Path::new("")).to_path_buf();
+        let stem = shot.file_stem().unwrap_or_default().to_ascii_uppercase();
+        groups.entry((dir, stem)).or_default().push(shot);
+    }
+    let mut dated = Vec::new();
+    for shots in groups.into_values() {
+        progress.check()?;
+        let at = shots.iter().map(|s| taken_at(s)).reduce(|a, b| a.or(b)).unwrap();
+        progress.add(shots.len() as u64);
+        dated.extend(shots.into_iter().map(|s| (s, at.clone())));
+    }
+    Ok(dated)
 }
 
 /// The date folder of a photo or video, below the library's root.

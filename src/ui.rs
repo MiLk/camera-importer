@@ -8,9 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use camera_importer::awake::StayAwake;
-use camera_importer::backup::{self, BackupReport};
-use camera_importer::card::{self, CardReport};
-use camera_importer::import::{self, ImportReport, Waiting};
+use camera_importer::backup;
+use camera_importer::card;
+use camera_importer::describe::{
+    backup_details, card_details, check_name, describe_backup, describe_card, describe_import, import_details,
+    import_failed, import_name, plural, BACKUP_NAME,
+};
+use camera_importer::import::{self, Waiting};
 use camera_importer::jpeg;
 use camera_importer::library::{self, Choice, Day, DaySummary, ExportReport, Mark};
 use camera_importer::log::{log_path, Run};
@@ -192,6 +196,9 @@ struct ImporterView {
     zoom: Option<(f32, f32)>,
     drag: Option<Drag>,
     job: Option<Job>,
+    /// How the last job went. Stays until it's closed or another job starts.
+    result: Option<Notice>,
+    /// Anything else to tell. Goes away with the next action.
     notice: Option<Notice>,
 }
 
@@ -203,7 +210,7 @@ fn to_render_image(rgb: &RgbImage, exposure: f32) -> Arc<RenderImage> {
     // Row by row on every core, to keep up with the exposure keys at full size.
     bgra.par_chunks_mut(w as usize * 4).zip(rgb.as_raw().par_chunks(w as usize * 3)).for_each(
         |(to, from)| {
-            for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(3)) {
+            for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<3>().0) {
                 to[0] = curve[from[2] as usize];
                 to[1] = curve[from[1] as usize];
                 to[2] = curve[from[0] as usize];
@@ -223,10 +230,6 @@ fn load_thumb(path: &Path, exposure: f32) -> Option<Shown> {
     let mut start = Vec::new();
     File::open(path).ok()?.take(PHOTO_START).read_to_end(&mut start).ok()?;
     Some(Shown::new(jpeg::thumbnail(&start)?, exposure))
-}
-
-fn plural(n: usize, one: &str) -> String {
-    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
 impl ImporterView {
@@ -261,6 +264,7 @@ impl ImporterView {
             zoom: None,
             drag: None,
             job: None,
+            result: None,
         };
         view.refresh_days(cx);
         view
@@ -287,12 +291,12 @@ impl ImporterView {
                 this.waiting = waiting;
                 this.listing = false;
                 // An import can add photos to the day that is open.
-                if let Some(open) = this.day.as_ref().map(|d| d.date) {
-                    let fresh = this.days.iter().find(|d| d.date == open).cloned();
-                    if let Some(fresh) = fresh.filter(|f| {
-                        this.day.as_ref().is_some_and(|d| d.photos.len() != f.photos)
-                    }) {
-                        this.open_day(&fresh, cx);
+                if let Some(day) = &mut this.day {
+                    let fresh = this.days.iter().find(|d| d.date == day.date);
+                    if fresh.is_some_and(|f| f.photos != day.photos.len()) {
+                        day.reload_photos();
+                        this.set_filter(this.filter, cx); // stays on the same photo
+                        this.load_thumbs(cx);
                     }
                 }
                 cx.notify();
@@ -329,12 +333,21 @@ impl ImporterView {
         // Carry on where the last session stopped.
         self.index = day.photos.iter().position(|p| day.mark(p).is_none()).unwrap_or(0);
 
+        self.day = Some(day);
+        self.load_thumbs(cx);
+        self.load_nearby(cx);
+        cx.notify();
+    }
+
+    /// Load the thumbnails that aren't there yet.
+    fn load_thumbs(&mut self, cx: &mut Context<Self>) {
+        let Some(day) = &self.day else { return };
         let photos: Vec<(String, PathBuf, f32)> = day
             .photos
             .iter()
+            .filter(|n| !self.thumbs.contains_key(*n))
             .map(|n| (n.clone(), day.path.join(n), day.choice(n).exposure))
             .collect();
-        self.day = Some(day);
         self.thumbs_task = Some(cx.spawn(async move |this, cx| {
             for batch in photos.chunks(24) {
                 let batch = batch.to_vec();
@@ -358,8 +371,6 @@ impl ImporterView {
                 }
             }
         }));
-        self.load_nearby(cx);
-        cx.notify();
     }
 
     fn fail(&mut self, text: String, cx: &mut Context<Self>) {
@@ -582,6 +593,7 @@ impl ImporterView {
         let progress = Arc::new(Progress::default());
         self.job = Some(Job { unit, progress: progress.clone() });
         self.notice = None;
+        self.result = None;
         let run = Run::start(&self.settings_path, name);
         // Its own thread: a backup can take hours, and keeps the computer awake.
         let (send, receive) = futures_channel::oneshot::channel();
@@ -603,7 +615,7 @@ impl ImporterView {
                 if let Err(e) = run.finish(&notice.text, &notice.details) {
                     notice.text += &format!(" {e}");
                 }
-                this.notice = Some(notice);
+                this.result = Some(notice);
                 this.refresh_days(cx);
                 cx.notify();
             })
@@ -719,6 +731,18 @@ impl ImporterView {
         })
     }
 
+    fn set_waiting(&mut self, backup: &Backup, wait: bool, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        let changed = self.change_settings(|settings| {
+            settings.backups.iter_mut().filter(|b| *b == backup).for_each(|b| b.set_waiting(wait));
+            Ok(())
+        });
+        self.notice = changed.err().map(|e| Notice::new(e, true));
+        cx.notify();
+    }
+
     fn leave_out(&mut self, backup: Backup, cx: &mut Context<Self>) {
         self.choose_folder("Leave out", cx, move |this, folder, cx| {
             this.change_backups(cx, |settings| settings.leave_out(&backup, &folder))
@@ -740,7 +764,7 @@ impl ImporterView {
             move |_, report| Notice {
                 text: describe_import(&report),
                 details: import_details(&report),
-                error: false,
+                error: import_failed(&report),
                 folder: (!report.left.is_empty()).then_some(folder),
             },
         );
@@ -769,8 +793,8 @@ impl ImporterView {
             cx,
             move |progress| backup::backup(&settings, progress),
             move |this, report| {
-                let mut notice =
-                    Notice::new(describe_backup(&report, left_out), !report.is_complete());
+                let error = report.has_problems() || report.without_library;
+                let mut notice = Notice::new(describe_backup(&report, left_out), error);
                 notice.details = backup_details(&report);
                 if report.is_complete() {
                     let when = chrono::Local::now().format("%-d %b %Y, %H:%M").to_string();
@@ -1201,7 +1225,21 @@ impl ImporterView {
                         }),
                     ))
             });
-            let (to_change, to_remove) = (backup.clone(), backup.clone());
+            let (to_change, to_remove, to_wait) = (backup.clone(), backup.clone(), backup.clone());
+            let seconds = backup.longest_wait().as_secs();
+            let waits = seconds > 0;
+            let waiting = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(muted(if waits {
+                    format!("Waits up to {seconds} s for a drive that is asleep")
+                } else {
+                    "Doesn't wait for a drive that is asleep".into()
+                }))
+                .child(button(("wait", i), if waits { "Don't wait" } else { "Wait for it" }, idle).on_click(
+                    cx.listener(move |this, _, _, cx| this.set_waiting(&to_wait, !waits, cx)),
+                ));
             div()
                 .flex()
                 .items_center()
@@ -1217,7 +1255,8 @@ impl ImporterView {
                         .flex_col()
                         .gap_1()
                         .child(format!("{}. {}  \u{2192}  {}", i + 1, backup.from.display(), backup.to.display()))
-                        .children(excluded),
+                        .children(excluded)
+                        .child(waiting),
                 )
                 .child(button(("leave-out", i), "Leave out a folder...", idle).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -1246,6 +1285,9 @@ impl ImporterView {
                 .child(div().text_lg().pt_4().child("Backups"))
                 .child(muted("Run in this order. They copy what is new or changed, and never delete anything."))
                 .child(div().w_full().flex().flex_col().children(backups))
+                .children(self.settings.backups_miss_library().then(|| {
+                    div().text_sm().text_color(rgb(REJECT)).child("The photo library isn't in any of these backups.")
+                }))
                 .child(button("add-backup", "Add a backup...", idle).on_click(cx.listener(|this, _, _, cx| {
                     if this.job.is_none() {
                         this.add_backup(cx)
@@ -1473,173 +1515,74 @@ impl ImporterView {
             }))
     }
 
-    /// Progress and results, over the bottom right of the photo.
-    fn render_status(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let panel = || {
-            div()
-                .absolute()
-                .right_3()
-                .bottom(px(STRIP + 12.))
-                .max_w(px(460.))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .text_sm()
-                .bg(rgb(RAISED))
-                .border_1()
-                .border_color(rgb(0x4a4a4a))
-        };
-        if let Some(job) = &self.job {
-            let (done, total) = (job.progress.done(), job.progress.total());
-            let step = job.progress.step();
-            let text = match job.unit {
-                _ if job.progress.is_stopped() => "Stopping...".to_string(),
-                _ if total == 0 => step,
-                Unit::Files => format!("{step} {done} of {total}"),
-                Unit::Bytes => format!("{step} ({}%)", done.min(total) * 100 / total),
-            };
-            let stop = (job.unit == Unit::Bytes && !job.progress.is_stopped()).then(|| {
-                let progress = job.progress.clone();
-                button("stop", "Stop", true).on_click(move |_, _, _| progress.stop())
-            });
-            return Some(panel().flex().items_center().gap_3().child(text).children(stop));
-        }
-        if let Some(notice) = &self.notice {
-            let folder = notice.folder.clone();
-            return Some(
-                panel()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when(notice.error, |d| d.border_color(rgb(REJECT)))
-                    .child(notice.text.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .children(folder.map(|folder| {
-                                button("open-folder", "Open folder", true)
-                                    .on_click(move |_, _, cx| cx.open_with_system(&folder))
-                            }))
-                            .child(button("dismiss", "Close", true).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.notice = None;
-                                    cx.notify();
-                                },
-                            ))),
-                    ),
-            );
-        }
-        None
+    /// Progress, results and problems, over the bottom right of the photo.
+    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+        let result = self.result.as_ref().map(|n| notice_panel("result", n, |this| this.result = None, cx));
+        let notice = self.notice.as_ref().map(|n| notice_panel("notice", n, |this| this.notice = None, cx));
+        div()
+            .absolute()
+            .right_3()
+            .bottom(px(STRIP + 12.))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_2()
+            .children(self.job.as_ref().map(job_panel))
+            .children(result)
+            .children(notice)
     }
 }
 
-pub const BACKUP_NAME: &str = "Backup";
-
-pub fn import_name(source: &Path) -> String {
-    format!("Import from {}", source.display())
+/// Its own mouse handling, so that a click on it doesn't zoom the photo behind.
+fn panel() -> Div {
+    div()
+        .occlude()
+        .max_w(px(460.))
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .text_sm()
+        .bg(rgb(RAISED))
+        .border_1()
+        .border_color(rgb(0x4a4a4a))
 }
 
-pub fn check_name(card: &Path) -> String {
-    format!("Check of {}", card.display())
-}
-
-pub fn import_details(report: &ImportReport) -> Vec<String> {
-    report.left.iter().map(|(path, why)| format!("Not imported: {} ({why})", path.display())).collect()
-}
-
-pub fn backup_details(report: &BackupReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    for step in &report.steps {
-        let to = step.to.display();
-        lines.extend(step.errors.iter().map(|e| format!("Not copied to {to}: {e}")));
-        lines.extend(step.set_aside.iter().map(|p| format!("Different version set aside: {}", p.display())));
-    }
-    lines
-}
-
-pub fn card_details(report: &CardReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    for place in &report.places {
-        lines.extend(place.missing.iter().map(|f| format!("Missing or different in {}: {f}", place.name)));
-    }
-    lines.extend(report.undated.iter().map(|f| format!("No readable date: {f}")));
-    lines
-}
-
-pub fn describe_import(report: &ImportReport) -> String {
-    let mut text = if report.stopped { "Stopped. " } else { "" }.to_string();
-    text += &match (report.moved, report.copied) {
-        (0, 0) => "Nothing new to import.".to_string(),
-        (n, 0) => format!("Imported {}.", plural(n, "file")),
-        (_, n) => format!("Copied and checked {}. The originals are untouched.", plural(n, "file")),
+fn job_panel(job: &Job) -> Div {
+    let (done, total) = (job.progress.done(), job.progress.total());
+    let step = job.progress.step();
+    let text = match job.unit {
+        _ if job.progress.is_stopped() => "Stopping...".to_string(),
+        _ if total == 0 => step,
+        Unit::Files => format!("{step} {done} of {total}"),
+        Unit::Bytes => format!("{step} ({}%)", done.min(total) * 100 / total),
     };
-    if report.already > 0 {
-        text += &format!(" {} already imported before.", report.already);
-    }
-    if let Some((path, why)) = report.left.first() {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        text += &format!(
-            " {} not imported. First one: {name} ({why}).",
-            plural(report.left.len(), "file")
-        );
-    }
-    text
+    let stop = (job.unit == Unit::Bytes && !job.progress.is_stopped()).then(|| {
+        let progress = job.progress.clone();
+        button("stop", "Stop", true).on_click(move |_, _, _| progress.stop())
+    });
+    panel().flex().items_center().gap_3().child(text).children(stop)
 }
 
-pub fn describe_backup(report: &BackupReport, left_out: Option<i32>) -> String {
-    let mut text = if report.is_complete() { "Backup complete." } else { "Backup NOT complete." }.to_string();
-    for step in &report.steps {
-        let to = step.to.display();
-        text += &match &step.problem {
-            None => format!(" {} to {to}.", plural(step.copied, "file")),
-            Some(why) => format!(" Nothing to {to} ({why})."),
-        };
-    }
-    let aside: usize = report.steps.iter().map(|s| s.set_aside.len()).sum();
-    if aside > 0 {
-        text += &format!(
-            " {} in the backup didn't match and moved to its _replaced folder.",
-            plural(aside, "file")
-        );
-    }
-    let errors: Vec<&String> = report.steps.iter().flat_map(|s| &s.errors).collect();
-    if let Some(first) = errors.first() {
-        text += &format!(" {} not copied. First one: {first}", plural(errors.len(), "file"));
-    }
-    if let Some(year) = left_out {
-        text += &format!(" Photos from {year} were left out.");
-    }
-    text
-}
-
-pub fn describe_card(report: &CardReport) -> String {
-    let mut text = if report.safe_to_format() {
-        let places: Vec<&str> = report.places.iter().map(|p| p.name.as_str()).collect();
-        format!(
-            "Safe to format. All {} are identical in {}.",
-            plural(report.shots, "photo or video").replace("photo or videos", "photos and videos"),
-            places.join(", ")
-        )
-    } else if report.shots == 0 {
-        "No photos or videos found in this folder.".to_string()
-    } else {
-        format!("Don't format it yet. Checked {} files.", report.shots)
-    };
-    for place in &report.places {
-        if !place.reachable {
-            text += &format!(" Couldn't reach {}.", place.name);
-        } else if let Some(first) = place.missing.first() {
-            text += &format!(" {} missing or different in {}, such as {first}.", place.missing.len(), place.name);
-        }
-    }
-    if let Some(first) = report.undated.first() {
-        text += &format!(" {} without a readable date, such as {first}.", plural(report.undated.len(), "file"));
-    }
-    if report.others > 0 {
-        text += &format!(" {} of another kind not checked.", plural(report.others, "file"));
-    }
-    text
+fn notice_panel(
+    id: &'static str,
+    notice: &Notice,
+    close: fn(&mut ImporterView),
+    cx: &mut Context<ImporterView>,
+) -> Div {
+    let open = notice.folder.clone().map(|folder| {
+        button((id, 0usize), "Open folder", true).on_click(move |_, _, cx| cx.open_with_system(&folder))
+    });
+    let close = button((id, 1usize), "Close", true).on_click(cx.listener(move |this, _, _, cx| {
+        close(this);
+        cx.notify();
+    }));
+    panel()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .when(notice.error, |d| d.border_color(rgb(REJECT)))
+        .child(notice.text.clone())
+        .child(div().flex().gap_2().children(open).child(close))
 }
 
 fn muted(text: impl Into<SharedString>) -> Div {
@@ -1688,7 +1631,7 @@ impl Render for ImporterView {
                             .child(self.render_strip(window, cx))
                     }),
             )
-            .children(self.render_status(cx))
+            .child(self.render_status(cx))
     }
 }
 

@@ -3,14 +3,12 @@
 //! From the library's own `Import` folder they are moved. From anywhere else, such
 //! as a memory card, they are copied, and the originals stay untouched.
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::copy::{check_space, copy_checked, gigabytes, same_content};
+use crate::copy::{check_space, copy_checked, gigabytes, same_content, same_samples};
 use crate::progress::{Progress, STOPPED};
-use crate::{collect_files, date_folder, is_shot, is_video, taken_at};
+use crate::{collect_files, date_folder, is_shot, is_video, shot_dates};
 
 /// The folder of the library where photos wait to be filed.
 pub const IMPORT_FOLDER: &str = "Import";
@@ -57,37 +55,34 @@ struct Shot {
     size: u64,
 }
 
-/// Where every photo and video in `source` belongs. A JPG and RAF of the same shot
-/// stay together, so they share one date, even if their names differ in case.
+/// Where every photo and video in `source` belongs.
 fn plan(source: &Path, root: &Path, report: &mut ImportReport, progress: &Progress) -> Result<Vec<Shot>, String> {
     let files = collect_files(source).map_err(|e| format!("Can't read {}: {e}", source.display()))?;
-    progress.start("Reading dates", files.len() as u64);
-    let mut shots: BTreeMap<(PathBuf, OsString), Vec<PathBuf>> = BTreeMap::new();
-    for f in files {
-        match (f.parent(), f.file_stem()) {
-            (Some(dir), Some(stem)) if is_shot(&f) => {
-                shots.entry((dir.to_path_buf(), stem.to_ascii_uppercase())).or_default().push(f)
-            }
-            _ => report.left.push((f, "Not a JPG, RAF or MOV".into())),
-        }
-    }
+    let (shots, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_shot(f));
+    report.left.extend(others.into_iter().map(|f| (f, "Not a JPG, RAF or MOV".into())));
     let mut planned = Vec::new();
-    for files in shots.into_values() {
-        progress.check()?;
-        let at = files.iter().map(|f| taken_at(f)).reduce(|a, b| a.or(b)).unwrap();
-        for from in files {
-            progress.add(1);
-            let size = fs::metadata(&from).map(|m| m.len()).map_err(|e| e.to_string());
-            match (at.clone(), size) {
-                (Ok(at), Ok(size)) => {
-                    let to = root.join(date_folder(at)).join(from.file_name().unwrap_or_default());
-                    planned.push(Shot { from, to, size });
-                }
-                (Err(e), _) | (_, Err(e)) => report.left.push((from, e)),
+    for (from, at) in shot_dates(shots, progress)? {
+        let size = fs::metadata(&from).map(|m| m.len()).map_err(|e| e.to_string());
+        match (at, size) {
+            (Ok(at), Ok(size)) => {
+                let to = root.join(date_folder(at)).join(from.file_name().unwrap_or_default());
+                planned.push(Shot { from, to, size });
             }
+            (Err(e), _) | (_, Err(e)) => report.left.push((from, e)),
         }
     }
     Ok(planned)
+}
+
+/// Whether a shot on a card is in the library already. The card check compares every
+/// byte; this only has to be sure that it is the same photo, and all of it.
+fn is_imported(shot: &Shot) -> Result<bool, String> {
+    let Ok(there) = fs::metadata(&shot.to) else { return Ok(false) };
+    if there.len() == shot.size && same_samples(&shot.from, &shot.to, shot.size)? {
+        Ok(true)
+    } else {
+        Err(format!("A different {} is already there", shot.to.display()))
+    }
 }
 
 fn move_one(shot: &Shot) -> Result<(), String> {
@@ -106,7 +101,7 @@ fn same_place(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-fn inside(a: &Path, b: &Path) -> bool {
+pub(crate) fn inside(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a.starts_with(&b))
 }
 
@@ -121,11 +116,11 @@ pub fn import(source: &Path, root: &Path, progress: &Progress) -> Result<ImportR
         ));
     }
     let mut report = ImportReport::default();
-    let mut shots = plan(source, root, &mut report, progress)?;
+    let planned = plan(source, root, &mut report, progress)?;
 
     if moving {
-        progress.start("Moving", shots.len() as u64);
-        for shot in shots {
+        progress.start("Moving", planned.len() as u64);
+        for shot in planned {
             if progress.is_stopped() {
                 report.stopped = true;
                 break;
@@ -139,20 +134,17 @@ pub fn import(source: &Path, root: &Path, progress: &Progress) -> Result<ImportR
         return Ok(report);
     }
 
-    // Copies only get their name once complete, so the same size means the same photo.
-    // The card check compares every byte.
-    shots.retain(|shot| match fs::metadata(&shot.to) {
-        Ok(there) if there.len() == shot.size => {
-            report.already += 1;
-            false
+    progress.start("Looking for what is new", planned.len() as u64);
+    let mut shots = Vec::new();
+    for shot in planned {
+        progress.check()?;
+        match is_imported(&shot) {
+            Ok(true) => report.already += 1,
+            Ok(false) => shots.push(shot),
+            Err(why) => report.left.push((shot.from, why)),
         }
-        Ok(_) => {
-            let why = format!("A different {} is already there", shot.to.display());
-            report.left.push((shot.from.clone(), why));
-            false
-        }
-        Err(_) => true,
-    });
+        progress.add(1);
+    }
     let bytes: u64 = shots.iter().map(|s| s.size).sum();
     check_space(root, bytes)?;
     progress.start(format!("Copying {} files, {}", shots.len(), gigabytes(bytes)), 2 * bytes);

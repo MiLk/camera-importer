@@ -1,8 +1,10 @@
 //! The date folders (`YYYY_MM/YYYYMMDD`), which photos are picked, and exporting them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::NaiveDate;
 use rayon::prelude::*;
@@ -124,10 +126,12 @@ fn read_json<T: Default + DeserializeOwned>(path: &Path) -> Result<T, String> {
     }
 }
 
-/// Write to a temporary file first, so an interruption never leaves half a file.
+/// Write to a temporary file first, so an interruption never leaves half a file. It has
+/// to be on the drive before the rename, or a power cut could keep only the name.
 pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)
+    File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()))
         .and_then(|_| fs::rename(&tmp, path))
         .map_err(|e| format!("Can't write {}: {e}", path.display()))
 }
@@ -152,7 +156,7 @@ pub fn list_days(root: &Path) -> Vec<DaySummary> {
             (!day.photos.is_empty()).then(|| day.summary())
         })
         .collect();
-    days.sort_by(|a, b| b.date.cmp(&a.date));
+    days.sort_by_key(|d| std::cmp::Reverse(d.date));
     days
 }
 
@@ -164,6 +168,11 @@ impl Day {
             choices: read_json(&summary.path.join(SELECTION_FILE))?,
             path: summary.path.clone(),
         })
+    }
+
+    /// List the photos again, such as after an import. What was decided stays.
+    pub fn reload_photos(&mut self) {
+        self.photos = jpegs_in(&self.path);
     }
 
     pub fn choice(&self, name: &str) -> Choice {
@@ -280,14 +289,28 @@ pub fn export(day: &Path, picks: &[(String, f32)], progress: &Progress) -> Resul
     let dir = day.join(EXPORT_DIR);
     fs::create_dir_all(&dir).map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
     let record_path = day.join(EXPORTED_FILE);
-    let mut record: BTreeMap<String, Exported> = read_json(&record_path)?;
+    let record: Mutex<BTreeMap<String, Exported>> = Mutex::new(read_json(&record_path)?);
+    // After every photo: an export that is interrupted has to know its own files later.
+    let remember = |name: &str, exported: Exported| {
+        let mut record = record.lock().unwrap();
+        record.insert(name.to_string(), exported);
+        let json = serde_json::to_vec_pretty(&*record).map_err(|e| e.to_string())?;
+        write_whole(&record_path, &json)
+    };
     let target = |name: &str| Path::new(name).with_extension("jpg");
 
     progress.start("Exporting", picks.len() as u64);
     let results: HashMap<&str, Result<Outcome, String>> = picks
         .par_iter()
         .map(|(name, ev)| {
-            let result = export_one(&day.join(name), &dir.join(target(name)), *ev, record.get(name));
+            let last = record.lock().unwrap().get(name).copied();
+            let result = export_one(&day.join(name), &dir.join(target(name)), *ev, last.as_ref());
+            let result = result.and_then(|outcome| {
+                if let Outcome::Written(e) | Outcome::Updated(e) = outcome {
+                    remember(name, e)?;
+                }
+                Ok(outcome)
+            });
             progress.add(1);
             (name.as_str(), result)
         })
@@ -296,22 +319,12 @@ pub fn export(day: &Path, picks: &[(String, f32)], progress: &Progress) -> Resul
     let mut report = ExportReport::default();
     for (name, _) in picks {
         match &results[name.as_str()] {
-            Ok(Outcome::Written(e)) => {
-                record.insert(name.clone(), *e);
-                report.written += 1;
-            }
-            Ok(Outcome::Updated(e)) => {
-                record.insert(name.clone(), *e);
-                report.updated += 1;
-            }
+            Ok(Outcome::Written(_)) => report.written += 1,
+            Ok(Outcome::Updated(_)) => report.updated += 1,
             Ok(Outcome::UpToDate) => report.skipped += 1,
             Ok(Outcome::Foreign) => report.protected.push(name.clone()),
             Err(e) => report.errors.push(format!("{name}: {e}")),
         }
-    }
-    if report.written + report.updated > 0 {
-        let json = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
-        write_whole(&record_path, &json)?;
     }
     let ours: HashSet<String> =
         picks.iter().map(|(n, _)| target(n).to_string_lossy().to_lowercase()).collect();

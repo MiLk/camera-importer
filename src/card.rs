@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use crate::copy::read_piece;
+use crate::copy::{read_piece, DriveReader, PIECE};
+use crate::import::inside;
 use crate::progress::Progress;
 use crate::settings::{reach, Settings};
-use crate::{collect_files, date_folder, is_shot, taken_at};
-
-const PIECE: usize = 4 << 20;
+use crate::{collect_files, date_folder, is_shot, shot_dates};
 
 /// One place that should hold a copy of every shot.
 #[derive(Debug)]
@@ -44,12 +43,9 @@ fn identical(original: &Path, copies: &[Option<PathBuf>], progress: &Progress) -
     let fail = |e: std::io::Error| format!("{}: {e}", original.display());
     let mut file = File::open(original).map_err(fail)?;
     let size = file.metadata().map_err(fail)?.len();
-    let mut open: Vec<Option<File>> = copies
+    let mut open: Vec<Option<DriveReader>> = copies
         .iter()
-        .map(|p| {
-            let f = File::open(p.as_ref()?).ok()?;
-            (f.metadata().ok()?.len() == size).then_some(f)
-        })
+        .map(|p| DriveReader::open(p.as_ref()?).ok().filter(|copy| copy.size() == size))
         .collect();
     let mut expected = vec![0; PIECE];
     loop {
@@ -57,9 +53,9 @@ fn identical(original: &Path, copies: &[Option<PathBuf>], progress: &Progress) -
         let n = read_piece(&mut file, &mut expected).map_err(fail)?;
         // All places at once: the slowest drive sets the pace, not their sum.
         open.par_iter_mut().for_each(|slot| {
-            let Some(f) = slot else { return };
-            let mut piece = vec![0; n];
-            if !matches!(read_piece(f, &mut piece), Ok(m) if m == n) || piece != expected[..n] {
+            let Some(copy) = slot else { return };
+            let same = copy.next_piece().is_ok_and(|piece| piece == &expected[..n]);
+            if !same {
                 *slot = None;
             }
         });
@@ -87,6 +83,14 @@ pub fn check(card: &Path, settings: &Settings, progress: &Progress) -> Result<Ca
     // How to tell that each place is there, and its library folder.
     let backups = copies.iter().map(|c| (c.drive.as_path(), c.library.as_path()));
     let places: Vec<(&Path, &Path)> = std::iter::once((root.as_path(), root.as_path())).chain(backups).collect();
+    // A copy is always identical to itself, which says nothing about the others.
+    if let Some((_, copy)) = places.iter().find(|(_, copy)| inside(card, copy) || inside(copy, card)) {
+        return Err(format!(
+            "{} isn't a card: it overlaps {}, which cards are compared with.",
+            card.display(),
+            copy.display()
+        ));
+    }
     let mut report = CardReport {
         shots: shots.len(),
         others: others.len(),
@@ -96,14 +100,17 @@ pub fn check(card: &Path, settings: &Settings, progress: &Progress) -> Result<Ca
             .map(|(drive, library)| Place { name: library.display().to_string(), reachable: drive.is_dir(), missing: Vec::new() })
             .collect(),
     };
-    let size = |f: &PathBuf| fs::metadata(f).map_or(0, |m| m.len());
-    progress.start("Comparing the card with every copy", shots.iter().map(size).sum());
-    for shot in &shots {
+    let size = |f: &Path| fs::metadata(f).map_or(0, |m| m.len());
+    let bytes = shots.iter().map(|s| size(s)).sum();
+    // Dated as an import does, to look for each shot where that put it.
+    let dated = shot_dates(shots, progress)?;
+    progress.start("Comparing the card with every copy", bytes);
+    for (shot, at) in &dated {
         progress.check()?;
         let name = shot.file_name().unwrap_or_default();
         let shown = name.to_string_lossy().into_owned();
-        let folder = match taken_at(shot) {
-            Ok(at) => date_folder(at),
+        let folder = match at {
+            Ok(at) => date_folder(*at),
             Err(_) => {
                 report.undated.push(shown);
                 progress.add(size(shot));

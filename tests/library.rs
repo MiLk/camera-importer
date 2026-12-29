@@ -296,3 +296,41 @@ fn a_new_exposure_replaces_only_our_own_export() {
     assert_eq!(fs::read(day.join("DSCF0001.JPG")).unwrap(), original);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn an_export_records_each_photo_as_it_goes() {
+    let root = scratch("record");
+    let day = root.join("2026_12/20261225");
+    let original = photo(1, "2026:12:25 10:00:00", 90);
+    let picks: Vec<(String, f32)> = (0..150).map(|n| (format!("DSCF{n:04}.JPG"), 1.)).collect();
+    for (name, _) in &picks {
+        put(&day.join(name), &original);
+    }
+    // Closing the app halfway leaves what is on the drive at that moment.
+    let progress = Progress::default();
+    std::thread::scope(|s| {
+        let exporting = s.spawn(|| export(&day, &picks, &progress).unwrap());
+        while !day.join("exported.json").exists() && !exporting.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(progress.done() < 150, "the record only came at the end");
+        assert_eq!(exporting.join().unwrap().written, 150);
+    });
+    let again = export(&day, &picks, &Progress::default()).unwrap();
+    assert_eq!((again.skipped, again.protected.len()), (150, 0));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn photos_added_to_a_day_keep_what_was_decided() {
+    let root = scratch("reload");
+    let day = root.join("2026_12/20261225");
+    put(&day.join("DSCF0002.JPG"), b"x");
+    let mut open = Day::open(&list_days(&root)[0]).unwrap();
+    open.set_choice("DSCF0002.JPG", choice(Some(Mark::Pick), 0.5)).unwrap();
+    put(&day.join("DSCF0001.JPG"), b"x");
+    open.reload_photos();
+    assert_eq!(open.photos, ["DSCF0001.JPG", "DSCF0002.JPG"]);
+    assert_eq!(open.choice("DSCF0002.JPG"), choice(Some(Mark::Pick), 0.5));
+    fs::remove_dir_all(root).unwrap();
+}

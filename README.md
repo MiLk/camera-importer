@@ -62,7 +62,12 @@ copied, but a copy made earlier isn't deleted either.
 If one backup can't run, for example because a drive is missing, the others still do,
 and the app says that it isn't complete. If a folder to leave out can't be found, its
 backup copies nothing, in case the name is misspelled. The `Import` folder is never
-backed up.
+backed up, and neither are the Recycle Bin and the other folders that Windows keeps on a
+drive. A link to another folder isn't followed: the backup reports it and isn't complete,
+unless the link is left out.
+
+A network folder gets 90 seconds to wake up. For a NAS that has a drive letter, choose
+**Wait for it** next to the backup.
 
 ### Picking photos
 

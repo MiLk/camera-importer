@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use crate::copy::{check_space, copy_checked, gigabytes, same_content, set_modified, PARTIAL};
 use crate::import::IMPORT_FOLDER;
-use crate::progress::{Progress, STOPPED};
+use crate::is_system_dir;
+use crate::progress::Progress;
 use crate::settings::{below, plain, reach, Backup, Settings};
 
 /// Where files go when a backup has to put another version in their place.
@@ -22,21 +23,30 @@ const ATTEMPTS: u32 = 3;
 pub struct StepReport {
     pub to: PathBuf,
     pub copied: usize,
+    /// Files that were there already, and only had the wrong date.
+    pub redated: usize,
     /// Different versions found in the backup, moved to the `_replaced` folder.
     pub set_aside: Vec<PathBuf>,
     pub errors: Vec<String>,
-    /// Why nothing could be copied at all.
+    /// Why it couldn't run, or not to the end.
     pub problem: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct BackupReport {
     pub steps: Vec<StepReport>,
+    pub stopped: bool,
+    /// The photo library isn't in any of the backups.
+    pub without_library: bool,
 }
 
 impl BackupReport {
+    pub fn has_problems(&self) -> bool {
+        self.steps.iter().any(|s| !s.errors.is_empty() || s.problem.is_some())
+    }
+
     pub fn is_complete(&self) -> bool {
-        !self.steps.is_empty() && self.steps.iter().all(|s| s.errors.is_empty() && s.problem.is_none())
+        !self.steps.is_empty() && !self.stopped && !self.has_problems()
     }
 }
 
@@ -54,6 +64,20 @@ struct Todo {
     relative: PathBuf,
     size: u64,
     why: Why,
+    /// The backup has the same size, so perhaps only its date is off.
+    same_size: bool,
+}
+
+impl Todo {
+    fn space_needed(&self) -> u64 {
+        if self.why == Why::Suspect && self.same_size { 0 } else { self.size }
+    }
+}
+
+enum Done {
+    /// And where a different version that was there went.
+    Copied(Option<PathBuf>),
+    Redated,
 }
 
 struct Scan<'a> {
@@ -124,17 +148,19 @@ impl Scan<'_> {
             if self.skip.contains(&plainly) {
                 self.skipped.insert(plainly);
             } else if meta.is_dir() {
-                self.folder(&relative)?;
-            } else if meta.is_file()
-                && !IGNORED_FILES.iter().any(|i| name.eq_ignore_ascii_case(i))
+                if !is_system_dir(&name) {
+                    self.folder(&relative)?;
+                }
+            } else if !meta.is_file() {
+                // Following it could lead anywhere, even to a folder that was left out.
+                self.errors.push(format!("{} is a link, and those aren't copied", entry.path().display()));
+            } else if !IGNORED_FILES.iter().any(|i| name.eq_ignore_ascii_case(i))
                 && !name.to_string_lossy().ends_with(PARTIAL)
             {
-                let why = match there.get(&key(&name)) {
-                    Some(backup) => compare(&meta, backup),
-                    None => Some(Why::Missing),
-                };
-                if let Some(why) = why {
-                    self.todo.push(Todo { relative, size: meta.len(), why });
+                let backup = there.get(&key(&name));
+                if let Some(why) = backup.map_or(Some(Why::Missing), |b| compare(&meta, b)) {
+                    let same_size = backup.is_some_and(|b| b.len() == meta.len());
+                    self.todo.push(Todo { relative, size: meta.len(), why, same_size });
                 }
             }
         }
@@ -151,7 +177,7 @@ fn set_aside(root: &Path, relative: &Path, stamp: &str) -> Result<PathBuf, Strin
     Ok(aside)
 }
 
-fn update_one(from: &Path, to_root: &Path, todo: &Todo, stamp: &str, progress: &Progress) -> Result<Option<PathBuf>, String> {
+fn update_one(from: &Path, to_root: &Path, todo: &Todo, stamp: &str, progress: &Progress) -> Result<Done, String> {
     let (src, dst) = (from.join(&todo.relative), to_root.join(&todo.relative));
     let mut aside = None;
     if todo.why == Why::Suspect {
@@ -163,7 +189,7 @@ fn update_one(from: &Path, to_root: &Path, todo: &Todo, stamp: &str, progress: &
             let modified = fs::metadata(&src).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
             let _ = set_modified(&dst, modified);
             progress.add(2 * todo.size);
-            return Ok(None);
+            return Ok(Done::Redated);
         }
         aside = Some(set_aside(to_root, &todo.relative, stamp)?);
     }
@@ -171,7 +197,7 @@ fn update_one(from: &Path, to_root: &Path, todo: &Todo, stamp: &str, progress: &
     loop {
         let before = progress.done();
         match copy_checked(&src, &dst, todo.why == Why::Outdated, progress) {
-            Ok(()) => return Ok(aside),
+            Ok(()) => return Ok(Done::Copied(aside)),
             Err(e) if attempt == ATTEMPTS || progress.is_stopped() => {
                 // Better the old version than none.
                 if let Some(aside) = aside.filter(|_| !dst.exists()) {
@@ -188,7 +214,14 @@ fn update_one(from: &Path, to_root: &Path, todo: &Todo, stamp: &str, progress: &
     }
 }
 
-fn run_step(backup: &Backup, skip: &HashSet<String>, stamp: &str, progress: &Progress) -> Result<StepReport, String> {
+/// Run one backup. What it did is in `report`, even if it fails or is stopped halfway.
+fn run_step(
+    backup: &Backup,
+    skip: &HashSet<String>,
+    stamp: &str,
+    progress: &Progress,
+    report: &mut StepReport,
+) -> Result<(), String> {
     let Backup { from, to, .. } = backup;
     for folder in [from, to] {
         reach(folder, backup.wait(folder), progress)??;
@@ -198,7 +231,8 @@ fn run_step(backup: &Backup, skip: &HashSet<String>, stamp: &str, progress: &Pro
     let mut scan =
         Scan { from, to, skip, skipped: HashSet::new(), progress, todo: Vec::new(), errors: Vec::new() };
     scan.folder(Path::new(""))?;
-    let (todo, errors, skipped) = (scan.todo, scan.errors, scan.skipped);
+    let (todo, skipped) = (scan.todo, scan.skipped);
+    report.errors = scan.errors;
     // A misspelled name would send a folder where it must not go.
     for folder in &backup.exclude {
         if !skipped.iter().any(|s| below(Path::new(&plain(folder)), Path::new(s)).is_some()) {
@@ -209,25 +243,33 @@ fn run_step(backup: &Backup, skip: &HashSet<String>, stamp: &str, progress: &Pro
             ));
         }
     }
-    let bytes: u64 = todo.iter().map(|t| t.size).sum();
-    check_space(to, bytes)?;
+    check_space(to, todo.iter().map(Todo::space_needed).sum())?;
 
-    let mut report = StepReport { errors, ..Default::default() };
-    progress.start(format!("{label}: {} files, {}", todo.len(), gigabytes(bytes)), 2 * bytes);
+    let bytes: u64 = todo.iter().map(|t| t.size).sum();
+    let step = format!("{label}: {} files, {}", todo.len(), gigabytes(bytes));
+    progress.start(step.clone(), 2 * bytes);
     let mut planned = 0;
     for t in &todo {
         match update_one(from, to, t, stamp, progress) {
-            Ok(aside) => {
+            Ok(Done::Copied(aside)) => {
                 report.copied += 1;
                 report.set_aside.extend(aside);
             }
-            Err(_) if progress.is_stopped() => return Err(STOPPED.into()),
-            Err(e) => report.errors.push(format!("{}: {e}", t.relative.display())),
+            Ok(Done::Redated) => report.redated += 1,
+            Err(e) if progress.is_stopped() => return Err(e),
+            Err(e) => {
+                report.errors.push(format!("{}: {e}", t.relative.display()));
+                // If a drive is gone, every other file would fail as well, and slowly.
+                for folder in [from, to] {
+                    reach(folder, backup.wait(folder), progress)??;
+                }
+                progress.start(step.clone(), 2 * bytes);
+            }
         }
         planned += 2 * t.size;
         progress.rewind(planned);
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Everything that stays out of any backup: photos that aren't filed yet, the year
@@ -260,7 +302,7 @@ pub fn backup(settings: &Settings, progress: &Progress) -> Result<BackupReport, 
     }
     let left_out = always_left_out(settings);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H%M%S").to_string();
-    let mut report = BackupReport::default();
+    let mut report = BackupReport { without_library: settings.backups_miss_library(), ..Default::default() };
     for b in &settings.backups {
         let skip: HashSet<String> = left_out
             .iter()
@@ -269,12 +311,29 @@ pub fn backup(settings: &Settings, progress: &Progress) -> Result<BackupReport, 
             .map(|p| plain(&p))
             .filter(|p| !p.is_empty())
             .collect();
-        let step = match run_step(b, &skip, &stamp, progress) {
-            Ok(step) => step,
-            Err(_) if progress.is_stopped() => return Err(STOPPED.into()),
-            Err(e) => StepReport { problem: Some(e), ..Default::default() },
-        };
-        report.steps.push(StepReport { to: b.to.clone(), ..step });
+        let mut step = StepReport { to: b.to.clone(), ..Default::default() };
+        match run_step(b, &skip, &stamp, progress, &mut step) {
+            Err(_) if progress.is_stopped() => report.stopped = true,
+            result => step.problem = result.err(),
+        }
+        report.steps.push(step);
+        if report.stopped {
+            break;
+        }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_may_only_have_the_wrong_date_needs_no_space() {
+        let space = |why, same_size| Todo { relative: PathBuf::new(), size: 7, why, same_size }.space_needed();
+        assert_eq!(space(Why::Suspect, true), 0);
+        assert_eq!(space(Why::Suspect, false), 7);
+        assert_eq!(space(Why::Outdated, true), 7);
+        assert_eq!(space(Why::Missing, false), 7);
+    }
 }
